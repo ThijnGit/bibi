@@ -1,0 +1,11 @@
+Private_Info_BiBi/
+_backups/
+__pycache__/
+*.pyc
+*.tmp
+*.broken.json
+bibi_memory.json
+.venv/
+.env
+.vscode/
+.idea/
