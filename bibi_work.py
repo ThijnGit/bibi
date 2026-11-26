@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+r"""
+Work mode for Bibi: the coding-agent tools of 'ai work', inside a Bibi chat.
+
+Only people the admin gave work rights can use it (python bibi.py admin,
+Profiles, "w N"). The admin picks, per person:
+
+  * ONE folder the person may work in. Bibi can only list, read and change
+    files inside it (and its subfolders), and /cd cannot leave it.
+  * whether Bibi may also run shell commands. A shell command is NOT limited
+    to the folder, so that level is for people the admin fully trusts.
+
+Every file change and every command is shown first and only happens after the
+person types y. For normal people Bibi's own data and program files are always
+off limits.
+
+The ADMIN gets a variant (WorkAgent(admin=True), python bibi.py admin): any
+folder may be used, including the one holding Bibi's own program files, so she
+can improve herself. Her stored data (profiles, PINs, answers) stays off limits
+to the file tools, because that is managed from the admin menus. Before the
+admin approves a change to an existing file, a copy of the old file is saved in
+a _backups folder inside the work folder.
+"""
+import difflib
+import json
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+SKIP = {".git", "node_modules", "vendor", "__pycache__", ".venv", "_backups"}
+MAX_ROUNDS = 15  # safety limit on tool-call rounds per task
+
+
+def check_base(base, trees, flats):
+    """Why this folder can't be given as a work folder, or None if it is fine.
+    trees: folders that are off limits with everything in them (Bibi's data).
+    flats: folders whose own files are off limits (Bibi's program files)."""
+    base = Path(base).resolve()
+    for t in trees:
+        t = Path(t).resolve()
+        if base == t or t in base.parents or base in t.parents:
+            return "That folder contains or is inside Bibi's own data, so it can't be used."
+    for f in flats:
+        f = Path(f).resolve()
+        if base == f or base in f.parents:
+            return "That folder holds Bibi's program files, so it can't be used."
+    return None
+
+
+def check_admin_base(base, trees):
+    """Admin version of check_base: any folder is fine except Bibi's data
+    itself (a folder that merely CONTAINS the data is fine, the data stays
+    protected inside it) or a whole drive."""
+    base = Path(base).resolve()
+    if base.parent == base:
+        return "Pick a project folder, not a whole drive."
+    for t in trees:
+        t = Path(t).resolve()
+        if base == t or t in base.parents:
+            return "That folder is inside Bibi's stored data, which is managed from the admin menus."
+    return None
+
+
+def rules(root, commands):
+    """Instructions added to Bibi's normal system prompt while working."""
+    text = (f"WORK MODE: you are also a coding agent working in the person's project "
+            f"folder, {root}. You can only reach files inside this folder. "
+            "Always read a file before editing it. Prefer replace_in_file for small "
+            "changes. Make the smallest change that solves the task, then briefly "
+            "explain what you did. The person approves every change before it happens.")
+    if not commands:
+        text += " You cannot run commands."
+    return text
+
+
+def _spec(name, desc, props, required):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": {
+            k: {"type": "string", "description": v} for k, v in props.items()},
+            "required": required}}}
+
+
+class WorkAgent:
+    def __init__(self, client, model, extra, trees=(), flats=(), admin=False):
+        self.client, self.model, self.extra = client, model, extra
+        self.admin = admin
+        self.trees = [Path(t).resolve() for t in trees]
+        self.flats = [Path(f).resolve() for f in flats]
+        self.base = self.root = self.previous = None
+        self.commands = False
+        self.messages = []        # the work conversation, kept apart from the normal chat
+        self.folder_note = ""     # tells the model about a folder switch, once
+
+    # ----- rights -----
+    def sync(self, folder, commands):
+        """Apply the rights the admin gave. Returns a problem text, or None."""
+        base = Path(folder).resolve()
+        problem = None if base.is_dir() else f"The work folder {base} does not exist."
+        if not problem:
+            problem = (check_admin_base(base, self.trees) if self.admin
+                       else check_base(base, self.trees, self.flats))
+        if problem:
+            return problem
+        self.commands = bool(commands)
+        if base != self.base:  # new or changed folder: start clean
+            self.base = self.root = base
+            self.previous = None
+            self.messages = []
+            self.folder_note = ""
+        return None
+
+    # ----- folders -----
+    def change_folder(self, arg):
+        """/cd: switch folder, but never outside the folder the admin allowed."""
+        arg = arg.strip().strip('"')
+        if not arg:
+            try:
+                subs = sorted(p.name for p in self.root.iterdir()
+                              if p.is_dir() and p.name not in SKIP
+                              and not p.name.startswith(".") and not self._protected(p))
+            except OSError:
+                subs = []
+            return (f"Working folder: {self.root}\nSubfolders: {', '.join(subs[:40]) or '(none)'}\n"
+                    "Use /cd NAME, /cd .. or /cd - to go back. You can work inside "
+                    f"{self.base} only.")
+        if arg == "-":
+            if self.previous is None:
+                return "There is no previous folder yet."
+            target = self.previous
+        else:
+            target = (self.root / Path(arg)).resolve()
+        if not target.is_dir():
+            return f"Not a folder: {target}"
+        if target != self.base and self.base not in target.parents:
+            return f"You can only work inside {self.base}."
+        if self._protected(target):
+            return "That folder is off limits."
+        if target == self.root:
+            return f"Already in {self.root}"
+        self.previous, self.root = self.root, target
+        self.folder_note = (f"[The working folder changed to {self.root}. Files from the "
+                            "previous folder are not available here.]\n")
+        return f"Working folder is now {self.root}"
+
+    # ----- safety -----
+    def _protected(self, p):
+        return (any(p == t or t in p.parents for t in self.trees)
+                or any(p.parent == f for f in self.flats))
+
+    def safe(self, path):
+        p = (self.root / path).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ValueError("Path is outside the work folder")
+        if self._protected(p):
+            raise ValueError("Bibi's own files are off limits")
+        return p
+
+    @staticmethod
+    def confirm(question):
+        return input(f"\n{question} [y/N] ").strip().lower() == "y"
+
+    # ----- tools -----
+    def list_files(self, path="."):
+        base = self.safe(path)
+        out = []
+        for p in sorted(base.rglob("*")):
+            if any(part in SKIP for part in p.parts) or p.is_dir() or self._protected(p):
+                continue
+            out.append(str(p.relative_to(self.root)))
+        return "\n".join(out[:300]) or "(empty)"
+
+    def read_file(self, path, start_line="", end_line=""):
+        p = self.safe(path)
+        if p.suffix.lower() == ".docx":
+            try:
+                from docx import Document  # pip install python-docx
+            except ImportError:
+                return "Error: run 'pip install python-docx' to read Word files."
+            doc = Document(p)
+            parts = [para.text for para in doc.paragraphs if para.text.strip()]
+            for table in doc.tables:
+                for row in table.rows:
+                    parts.append(" | ".join(cell.text for cell in row.cells))
+            return "\n".join(parts)[:30000]
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines(True)
+        try:
+            first = max(1, int(start_line)) if str(start_line).strip() else 1
+            last = int(end_line) if str(end_line).strip() else len(lines)
+        except ValueError:
+            return "Error: start_line and end_line must be numbers."
+        text, shown = "", 0
+        for line in lines[first - 1:last]:
+            if len(text) + len(line) > 30000:
+                break
+            text += line
+            shown += 1
+        end = first + shown - 1
+        if first == 1 and end >= len(lines):
+            return text  # the whole file, same as before
+        note = f"\n[Lines {first}-{end} of {len(lines)}."
+        if end < len(lines):
+            note += f" Call read_file again with start_line={end + 1} to continue."
+        return text + note + "]"
+
+    def write_file(self, path, content):
+        p = self.safe(path)
+        old = p.read_text(encoding="utf-8") if p.exists() else ""
+        diff = "".join(difflib.unified_diff(
+            old.splitlines(True), content.splitlines(True), "before", "after"))
+        print(f"\n--- write_file: {path} ---\n{diff or '(new/identical file)'}")
+        if not self.confirm("Apply this change?"):
+            return "The person rejected the change."
+        if self.admin and p.exists():  # keep the old version, so a change can be undone
+            try:
+                saved = (self.base / "_backups" / datetime.now().strftime("%Y%m%d-%H%M%S")
+                         / p.relative_to(self.base))
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, saved)
+                print(f"(old version saved in {saved})")
+            except Exception as e:
+                print(f"(could not save a backup: {e})")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"Wrote {path}"
+
+    def replace_in_file(self, path, old, new):
+        p = self.safe(path)
+        text = p.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            return f"Error: 'old' must match exactly once (found {text.count(old)})."
+        return self.write_file(path, text.replace(old, new))
+
+    def run_command(self, command):
+        if not self.commands:
+            return "Not allowed: this person has no permission to run commands."
+        print(f"\n--- run_command: {command}")
+        if not self.confirm("Run this command?"):
+            return "The person rejected the command."
+        r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
+                           text=True, timeout=120)
+        return (r.stdout + r.stderr)[-8000:] or "(no output)"
+
+    def _funcs(self):
+        funcs = {"list_files": self.list_files, "read_file": self.read_file,
+                 "write_file": self.write_file, "replace_in_file": self.replace_in_file}
+        if self.commands:
+            funcs["run_command"] = self.run_command
+        return funcs
+
+    def _tools(self):
+        tools = [
+            _spec("list_files", "List project files.", {"path": "Folder, default '.'"}, []),
+            _spec("read_file", "Read a file. Long files can be read in parts.",
+                  {"path": "File path",
+                   "start_line": "Optional first line number to read",
+                   "end_line": "Optional last line number to read"}, ["path"]),
+            _spec("write_file", "Create or overwrite a file with full content.",
+                  {"path": "File path", "content": "Full new content"}, ["path", "content"]),
+            _spec("replace_in_file",
+                  "Replace one exact snippet in a file. Prefer this for small edits.",
+                  {"path": "File path", "old": "Exact text to replace (must be unique)",
+                   "new": "Replacement text"}, ["path", "old", "new"]),
+        ]
+        if self.commands:
+            tools.append(_spec("run_command", "Run a shell command in the project folder.",
+                               {"command": "Shell command"}, ["command"]))
+        return tools
+
+    # ----- one task -----
+    def turn(self, task, system):
+        """Do one task. `system` is Bibi's system prompt plus the work rules."""
+        if not self.messages:
+            self.messages = [{"role": "system", "content": system}]
+        else:
+            self.messages[0]["content"] = system
+        snapshot = list(self.messages)  # to undo a half-finished task if it fails
+        self.messages.append({"role": "user", "content": self.folder_note + task})
+        self.folder_note = ""
+        try:
+            self._loop()
+        except Exception as e:
+            self.messages = snapshot
+            print(f"\n(error: {e})")
+        except KeyboardInterrupt:
+            self.messages = snapshot
+            raise
+
+    def _loop(self):
+        funcs = self._funcs()
+        tools = self._tools()
+        for _ in range(MAX_ROUNDS):
+            resp = self.client.chat.completions.create(
+                model=self.model, messages=self.messages, tools=tools, **self.extra)
+            msg = resp.choices[0].message
+            self.messages.append(msg)
+            if not msg.tool_calls:
+                print(f"\nBibi: {msg.content}")
+                return
+            for call in msg.tool_calls:
+                name = call.function.name
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    result = funcs[name](**args)
+                except Exception as e:
+                    result = f"Error: {e}"
+                self.messages.append({"role": "tool", "tool_call_id": call.id,
+                                      "content": str(result)})
+        print("\n(stopped: too many tool rounds)")
