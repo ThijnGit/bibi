@@ -29,22 +29,21 @@ from datetime import datetime
 from pathlib import Path
 
 SKIP = {".git", "node_modules", "vendor", "__pycache__", ".venv", "_backups"}
+ANYWHERE = "admin"  # typed as the work folder: no folder limit at all
 MAX_ROUNDS = 15  # safety limit on tool-call rounds per task
 
 
 def check_base(base, trees, flats):
     """Why this folder can't be given as a work folder, or None if it is fine.
-    trees: folders that are off limits with everything in them (Bibi's data).
-    flats: folders whose own files are off limits (Bibi's program files)."""
+    trees: Bibi's stored data. A work folder may not be that data or inside it.
+    A bigger folder (even a whole drive) is fine: the file tools still treat
+    the data as off limits inside it (see WorkAgent._protected).
+    flats: Bibi's program folders; their own files stay protected the same way."""
     base = Path(base).resolve()
     for t in trees:
         t = Path(t).resolve()
-        if base == t or t in base.parents or base in t.parents:
-            return "That folder contains or is inside Bibi's own data, so it can't be used."
-    for f in flats:
-        f = Path(f).resolve()
-        if base == f or base in f.parents:
-            return "That folder holds Bibi's program files, so it can't be used."
+        if base == t or t in base.parents:
+            return "That folder is inside Bibi's own data, so it can't be used."
     return None
 
 
@@ -62,10 +61,19 @@ def check_admin_base(base, trees):
     return None
 
 
-def rules(root, commands):
+def check_unrestricted(trees):
+    """The 'admin' (no folder limit) setting is only a problem if Bibi has no
+    stored data folder to protect, which never happens in normal use."""
+    return None
+
+
+def rules(root, commands, unrestricted=False):
     """Instructions added to Bibi's normal system prompt while working."""
+    reach = ("You can reach files anywhere on this device (use full paths outside "
+             "this folder), except Bibi's own stored data." if unrestricted
+             else "You can only reach files inside this folder. ")
     text = (f"WORK MODE: you are also a coding agent working in the person's project "
-            f"folder, {root}. You can only reach files inside this folder. "
+            f"folder, {root}. {reach}"
             "Always read a file before editing it. Prefer replace_in_file for small "
             "changes. Make the smallest change that solves the task, then briefly "
             "explain what you did. The person approves every change before it happens.")
@@ -90,20 +98,31 @@ class WorkAgent:
         self.flats = [Path(f).resolve() for f in flats]
         self.base = self.root = self.previous = None
         self.commands = False
+        self.unrestricted = False
         self.messages = []        # the work conversation, kept apart from the normal chat
         self.folder_note = ""     # tells the model about a folder switch, once
 
     # ----- rights -----
     def sync(self, folder, commands):
         """Apply the rights the admin gave. Returns a problem text, or None."""
-        base = Path(folder).resolve()
+        unrestricted = str(folder).strip().lower() == ANYWHERE
+        if unrestricted:  # start in Bibi's own program folder when known, else home
+            prog = self.flats[0] if self.flats and self.flats[0].is_dir() else Path.home()
+            base = prog.resolve()
+        else:
+            base = Path(folder).resolve()
         problem = None if base.is_dir() else f"The work folder {base} does not exist."
-        if not problem:
+        if not problem and unrestricted:
+            problem = check_unrestricted(self.trees)
+        elif not problem:
             problem = (check_admin_base(base, self.trees) if self.admin
                        else check_base(base, self.trees, self.flats))
         if problem:
             return problem
         self.commands = bool(commands)
+        if unrestricted != self.unrestricted:
+            self.base = None  # switching between limited and unlimited: start clean
+        self.unrestricted = unrestricted
         if base != self.base:  # new or changed folder: start clean
             self.base = self.root = base
             self.previous = None
@@ -124,7 +143,8 @@ class WorkAgent:
                 subs = []
             return (f"Working folder: {self.root}\nSubfolders: {', '.join(subs[:40]) or '(none)'}\n"
                     "Use /cd NAME, /cd .. or /cd - to go back. You can work inside "
-                    f"{self.base} only.")
+                    f"{self.base} only." if not self.unrestricted
+                    else "You can go to any folder on this device (/cd C:\\path or /cd /path).")
         if arg == "-":
             if self.previous is None:
                 return "There is no previous folder yet."
@@ -133,7 +153,8 @@ class WorkAgent:
             target = (self.root / Path(arg)).resolve()
         if not target.is_dir():
             return f"Not a folder: {target}"
-        if target != self.base and self.base not in target.parents:
+        if (not self.unrestricted and target != self.base
+                and self.base not in target.parents):
             return f"You can only work inside {self.base}."
         if self._protected(target):
             return "That folder is off limits."
@@ -146,12 +167,15 @@ class WorkAgent:
 
     # ----- safety -----
     def _protected(self, p):
-        return (any(p == t or t in p.parents for t in self.trees)
-                or any(p.parent == f for f in self.flats))
+        if any(p == t or t in p.parents for t in self.trees):
+            return True  # Bibi's stored data is always off limits
+        # Bibi's program files are off limits too, except with the "admin"
+        # (no folder limit) right, so the admin can improve Bibi herself.
+        return (not self.unrestricted) and any(p.parent == f for f in self.flats)
 
     def safe(self, path):
         p = (self.root / path).resolve()
-        if p != self.root and self.root not in p.parents:
+        if not self.unrestricted and p != self.root and self.root not in p.parents:
             raise ValueError("Path is outside the work folder")
         if self._protected(p):
             raise ValueError("Bibi's own files are off limits")
@@ -168,7 +192,10 @@ class WorkAgent:
         for p in sorted(base.rglob("*")):
             if any(part in SKIP for part in p.parts) or p.is_dir() or self._protected(p):
                 continue
-            out.append(str(p.relative_to(self.root)))
+            try:
+                out.append(str(p.relative_to(self.root)))
+            except ValueError:
+                out.append(str(p))
         return "\n".join(out[:300]) or "(empty)"
 
     def read_file(self, path, start_line="", end_line=""):
@@ -212,10 +239,14 @@ class WorkAgent:
         print(f"\n--- write_file: {path} ---\n{diff or '(new/identical file)'}")
         if not self.confirm("Apply this change?"):
             return "The person rejected the change."
-        if self.admin and p.exists():  # keep the old version, so a change can be undone
+        if (self.admin or self.unrestricted) and p.exists():  # keep the old version, so a change can be undone
             try:
+                try:
+                    rel = p.relative_to(self.base)
+                except ValueError:  # a file outside the home folder: keep its full path
+                    rel = Path(p.anchor.replace(":", "").strip("\\/") or "root", *p.parts[1:])
                 saved = (self.base / "_backups" / datetime.now().strftime("%Y%m%d-%H%M%S")
-                         / p.relative_to(self.base))
+                         / rel)
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(p, saved)
                 print(f"(old version saved in {saved})")

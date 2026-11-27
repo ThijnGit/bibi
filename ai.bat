@@ -11,6 +11,7 @@ echo     ai work          coding agent, can edit files in this folder (/cd to sw
 echo     ai chat          plain conversation, no file access
 echo     ai bibi          companion that remembers you
 echo     ai bibi admin    admin: personalities, profiles, work rights, Bibi's general behaviour
+echo     ai bibi tasks    run the agent tasks you queued in ai bibi admin (menu 10)
 echo.
 goto :eof
 

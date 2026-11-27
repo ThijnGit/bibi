@@ -32,6 +32,9 @@ The admin can also chat with Bibi about what she has learned and what she did
 for people (menu 7). She sees all profiles and conversation notes, but no PINs.
 Menu 8 is work mode for the admin: any folder, also Bibi's own program folder.
 Menu 9 asks Bibi if she wants to improve her helper functions or her own code.
+Menu 10 queues agent tasks (title, instructions, folder, commands yes/no). Run
+them later with 'python bibi.py tasks' (ai bibi tasks): pick one or run all
+pending; each change and command still needs your OK. Saved in DATA\tasks.json.
 Each person picks their own personality, adaptation and style inside a chat
 (/setup, /personality, /adapt).
 
@@ -819,6 +822,8 @@ def admin_answers():
 def describe_work(work):
     if not isinstance(work, dict) or not work.get("folder"):
         return "none"
+    if str(work["folder"]).lower() == "admin":
+        return f"{'files and commands' if work.get('commands') else 'files only'} ANYWHERE on this device"
     return f"{'files and commands' if work.get('commands') else 'files only'} in {work['folder']}"
 
 
@@ -846,9 +851,15 @@ def admin_work_rights(path, d):
     elif choice in ("f", "c"):
         current = (d.get("work") or {}).get("folder", "")
         hint = f" (Enter = {current})" if current else ""
+        print('  Type a folder path, or "admin" for NO folder limit (the whole device).')
         raw = input(f"Folder this person may work in{hint}: ").strip().strip('"') or current
         if not raw:
             print("A folder is needed.")
+            return
+        if raw.lower() == "admin":
+            d["work"] = {"folder": "admin", "commands": choice == "c"}
+            save_memory(d, path)
+            print(f"Saved: {describe_work(d['work'])}. Bibi's stored data stays off limits.")
             return
         base = Path(raw).expanduser()
         if not base.is_dir():
@@ -856,12 +867,12 @@ def admin_work_rights(path, d):
                 return
             base.mkdir(parents=True, exist_ok=True)
         base = base.resolve()
-        if base.parent == base:
-            print("Pick a project folder, not a whole drive.")
-            return
-        problem = check_base(base, [DATA_DIR], [Path(__file__).parent])
-        if problem:
-            print(problem)
+        # Whole drives and parent folders of Bibi's files are allowed. Only a
+        # folder that IS or is INSIDE Bibi's stored data is refused. The data
+        # stays protected inside a bigger folder by WorkAgent._protected().
+        data = DATA_DIR.resolve()
+        if base == data or data in base.parents:
+            print("That folder is inside Bibi's stored data, so it can't be used.")
             return
         d["work"] = {"folder": str(base), "commands": choice == "c"}
         save_memory(d, path)
@@ -1299,6 +1310,193 @@ def admin_improve():
             print("Use h or p.")
 
 
+# ---------- agent tasks (made in "ai bibi admin", run with "ai bibi tasks") ----------
+TASKS_FILE = DATA_DIR / "tasks.json"
+
+
+def load_tasks():
+    """The saved task list, or None if the file is unreadable (never overwrite it then)."""
+    try:
+        data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except Exception:
+        print(f"(tasks file is unreadable, fix or delete it: {TASKS_FILE})")
+        return None
+    return data if isinstance(data, list) else []
+
+
+def save_tasks(tasks):
+    TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TASKS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(TASKS_FILE)
+
+
+def task_line(i, t):
+    where = "anywhere" if str(t.get("folder", "")).lower() == "admin" else t.get("folder", "?")
+    cmds = " +commands" if t.get("commands") else ""
+    return f"  {i}. [{t.get('status', 'pending')}] {t.get('title', '(no title)')}  ({where}{cmds})"
+
+
+def show_tasks(tasks):
+    if not tasks:
+        print("  (no tasks yet)")
+    for i, t in enumerate(tasks, 1):
+        print(task_line(i, t))
+
+
+def ask_task_details(old=None):
+    """Ask for a task's title, instructions, folder and command permission."""
+    old = old or {}
+    program = str(Path(__file__).resolve().parent)
+    title = input(f"Short title{' (Enter keeps: ' + old['title'] + ')' if old else ''}: ").strip() \
+        or old.get("title", "")
+    if not title:
+        print("A title is needed.")
+        return None
+    print("What should Bibi do? Describe the task; finish with an empty line"
+          + (" (empty = keep the old text)." if old else "."))
+    lines = []
+    while True:
+        line = input("  > ")
+        if not line.strip():
+            break
+        lines.append(line)
+    prompt = "\n".join(lines).strip() or old.get("prompt", "")
+    if not prompt:
+        print("The task needs a description.")
+        return None
+    default = old.get("folder") or program
+    folder = input('Folder to work in, or "admin" for no folder limit '
+                   f"(Enter = {default}): ").strip().strip('"') or default
+    if folder.lower() == "admin":
+        folder = "admin"
+    elif not Path(folder).is_dir():
+        print(f"{folder} is not an existing folder.")
+        return None
+    commands = ask_yes_no("Let Bibi run shell commands for this task? Each one needs your OK, "
+                          "but a command is NOT limited to the folder.", bool(old.get("commands")))
+    return {"title": title, "prompt": prompt, "folder": folder, "commands": commands}
+
+
+def admin_tasks():
+    """Menu 10 of the admin: make the task list that 'ai bibi tasks' runs."""
+    while True:
+        tasks = load_tasks()
+        if tasks is None:
+            return
+        print("\nAgent tasks (run them later with: ai bibi tasks)")
+        show_tasks(tasks)
+        print("\n  a  add a task    e N  edit    d N  delete    r N  set back to pending")
+        print("  c  clear all finished (done) tasks")
+        cmd = input("Choose (Enter = back): ").strip().lower()
+        if not cmd:
+            return
+        word, _, num = cmd.partition(" ")
+        idx = int(num) - 1 if num.strip().isdigit() else None
+        if idx is not None and not 0 <= idx < len(tasks):
+            print("No task with that number.")
+            continue
+        if word == "a":
+            new = ask_task_details()
+            if new:
+                new.update(status="pending", created=f"{datetime.now():%Y-%m-%d %H:%M}",
+                           last_run=None)
+                tasks.append(new)
+                save_tasks(tasks)
+                print("Task added.")
+        elif word in ("e", "d", "r") and idx is None:
+            print(f"Give a number, for example: {word} 1")
+        elif word == "e":
+            new = ask_task_details(tasks[idx])
+            if new:
+                tasks[idx].update(new)
+                save_tasks(tasks)
+                print("Task changed.")
+        elif word == "d":
+            if input(f"Delete '{tasks[idx]['title']}'? [y/N] ").strip().lower() in ("y", "yes", "j", "ja"):
+                del tasks[idx]
+                save_tasks(tasks)
+                print("Deleted.")
+        elif word == "r":
+            tasks[idx]["status"] = "pending"
+            save_tasks(tasks)
+            print("Set back to pending.")
+        elif word == "c":
+            kept = [t for t in tasks if t.get("status") != "done"]
+            print(f"Removed {len(tasks) - len(kept)} finished task(s).")
+            save_tasks(kept)
+        else:
+            print("Use a, e N, d N, r N or c.")
+
+
+def run_one_task(tasks, t):
+    """Run one saved task with the coding agent. Every change and every command
+    still needs the admin's OK."""
+    agent = WorkAgent(client, MODEL, EXTRA, trees=[DATA_DIR], admin=True)
+    problem = agent.sync(t.get("folder", ""), t.get("commands"))
+    if problem:
+        print(f"Can't start this task: {problem}")
+        return
+    def system():
+        return (ADMIN_WORK_SYSTEM + f" Current date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
+                + work_rules(agent.root, agent.commands, agent.unrestricted))
+    print(f"\n=== Task: {t['title']} ===")
+    print(f"Folder: {agent.root}   Commands: {'allowed (each needs your OK)' if agent.commands else 'off'}")
+    print("Each change is shown first and only happens after you type y.\n")
+    t["last_run"] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    save_tasks(tasks)
+    try:
+        agent.turn(t["prompt"], system())
+        while True:
+            more = input("\nFollow-up for Bibi (Enter = this task is finished): ").strip()
+            if not more:
+                break
+            agent.turn(more, system())
+    except (KeyboardInterrupt, EOFError):
+        print("\n(Task stopped, left as it was.)")
+        return
+    mark = input("Mark this task as [d]one, [f]ailed, or Enter to leave it pending: ").strip().lower()
+    if mark in ("d", "done"):
+        t["status"] = "done"
+    elif mark in ("f", "failed"):
+        t["status"] = "failed"
+    save_tasks(tasks)
+
+
+def run_tasks():
+    """'ai bibi tasks': run the tasks made in 'ai bibi admin' (menu 10)."""
+    clear()
+    print("==========================================")
+    print("   BIBI TASKS - run the tasks you queued")
+    print("==========================================\n")
+    if not admin_login():
+        print("No access.")
+        return
+    while True:
+        tasks = load_tasks()
+        if tasks is None:
+            return
+        print("\nYour tasks:")
+        show_tasks(tasks)
+        pending = [t for t in tasks if t.get("status", "pending") == "pending"]
+        print(f"\n  {len(pending)} pending.  Type a number to run that task, "
+              "'a' to run all pending ones, Enter to quit.")
+        cmd = input("Choose: ").strip().lower()
+        if not cmd:
+            return
+        if cmd == "a":
+            todo = pending
+        elif cmd.isdigit() and 1 <= int(cmd) <= len(tasks):
+            todo = [tasks[int(cmd) - 1]]
+        else:
+            print("Type a task number, 'a', or press Enter.")
+            continue
+        for t in todo:
+            run_one_task(tasks, t)
+
+
 def run_admin():
     clear()
     print("==========================================")
@@ -1318,6 +1516,7 @@ def run_admin():
         print("  7. Ask Bibi: what she learned and what she did for people (chat)")
         print("  8. Work mode: Bibi reads and changes files in a folder you pick")
         print("  9. Ask Bibi if she wants to improve any of her functions")
+        print(" 10. Agent tasks: queue tasks that you run later with 'ai bibi tasks'")
         print("  0. Done")
         choice = input("\nChoose: ").strip()
         if choice in ("", "0"):
@@ -1340,6 +1539,8 @@ def run_admin():
             admin_work()
         elif choice == "9":
             admin_improve()
+        elif choice == "10":
+            admin_tasks()
 
 
 # ---------- prompt ----------
@@ -1812,7 +2013,7 @@ def run_work_mode(agent, mem, path):
                       "  /folder      show the current folder\n"
                       "  /back        return to the normal chat")
                 continue
-            agent.turn(task, build_system(mem) + "\n\n" + work_rules(agent.root, agent.commands))
+            agent.turn(task, build_system(mem) + "\n\n" + work_rules(agent.root, agent.commands, agent.unrestricted))
     except (KeyboardInterrupt, EOFError):
         print("\nBack to the normal chat.")
 
@@ -1854,6 +2055,14 @@ def run_session(path, mem):
         except Exception as e:
             print(f"(error: {e})")
             messages.pop()
+
+    # Someone with the "admin" (no folder limit) right goes straight into work
+    # mode after logging in. /back returns to the normal chat, /work comes back.
+    rights = read_work_rights(path, mem.get("work"))
+    if rights and str(rights.get("folder", "")).lower() == "admin":
+        mem["work"] = rights
+        run_work_mode(work_agent, mem, path)
+        print("\n(Normal chat. Type /work to go back to work mode.)")
 
     result = "quit"
     try:
@@ -1945,6 +2154,9 @@ def main():
     # "admin" starts admin mode; "learn" still works as an older name for it
     admin_mode = any(a.lower() in ("admin", "learn") for a in sys.argv[1:])
     try:
+        if any(a.lower() == "tasks" for a in sys.argv[1:]):  # ai bibi tasks
+            run_tasks()
+            return
         if admin_mode:  # admin mode: change Bibi's general behaviour, no user login
             run_admin()
             if input("\nStart chatting now? [y/N] ").strip().lower() != "y":
