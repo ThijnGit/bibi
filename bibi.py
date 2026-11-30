@@ -72,6 +72,7 @@ import os
 import re
 import shutil
 import sys
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -159,6 +160,9 @@ if os.getenv("LLM_REASONING"):
 
 
 def clear():
+    if os.getenv("BIBI_WEB"):  # no real screen to clear in the web page
+        print("\n" + "-" * 30)
+        return
     os.system("cls" if os.name == "nt" else "clear")
 
 
@@ -386,6 +390,8 @@ def make_pin(pin):
 
 def read_pin(prompt):
     """Read a PIN and show * for each character, so you can see typing works."""
+    if os.getenv("BIBI_WEB"):  # started by bibi_web.py: the PIN comes through the web page
+        return input(prompt)
     if os.name == "nt":
         import msvcrt
         print(prompt, end="", flush=True)
@@ -1336,7 +1342,8 @@ def save_tasks(tasks):
 def task_line(i, t):
     where = "anywhere" if str(t.get("folder", "")).lower() == "admin" else t.get("folder", "?")
     cmds = " +commands" if t.get("commands") else ""
-    return f"  {i}. [{t.get('status', 'pending')}] {t.get('title', '(no title)')}  ({where}{cmds})"
+    auto = "  AUTOMATED" if t.get("script") else ""
+    return f"  {i}. [{t.get('status', 'pending')}] {t.get('title', '(no title)')}  ({where}{cmds}){auto}"
 
 
 def show_tasks(tasks):
@@ -1389,7 +1396,7 @@ def admin_tasks():
         print("\nAgent tasks (run them later with: ai bibi tasks)")
         show_tasks(tasks)
         print("\n  a  add a task    e N  edit    d N  delete    r N  set back to pending")
-        print("  c  clear all finished (done) tasks")
+        print("  c  clear all finished (done) tasks    s N  forget the saved script (Bibi makes a new one)")
         cmd = input("Choose (Enter = back): ").strip().lower()
         if not cmd:
             return
@@ -1406,11 +1413,14 @@ def admin_tasks():
                 tasks.append(new)
                 save_tasks(tasks)
                 print("Task added.")
-        elif word in ("e", "d", "r") and idx is None:
+        elif word in ("e", "d", "r", "s") and idx is None:
             print(f"Give a number, for example: {word} 1")
         elif word == "e":
             new = ask_task_details(tasks[idx])
             if new:
+                if (new["prompt"], new["folder"]) != (tasks[idx]["prompt"], tasks[idx]["folder"]):
+                    if tasks[idx].pop("script", None):
+                        print("The job changed, so its saved script was dropped; Bibi makes a new one next run.")
                 tasks[idx].update(new)
                 save_tasks(tasks)
                 print("Task changed.")
@@ -1423,22 +1433,49 @@ def admin_tasks():
             tasks[idx]["status"] = "pending"
             save_tasks(tasks)
             print("Set back to pending.")
+        elif word == "s":
+            print("Script forgotten." if tasks[idx].pop("script", None) else "This task has no saved script.")
+            save_tasks(tasks)
         elif word == "c":
             kept = [t for t in tasks if t.get("status") != "done"]
             print(f"Removed {len(tasks) - len(kept)} finished task(s).")
             save_tasks(kept)
         else:
-            print("Use a, e N, d N, r N or c.")
+            print("Use a, e N, d N, r N, s N or c.")
+
+
+AUTOMATE_TASK = (
+    "AUTOMATE THIS. You just did the task above by running these commands:\n"
+    "{commands}\n\nTurn it into ONE non-interactive script that does the whole job, so that "
+    "next time nothing has to be thought through. Write it with write_file to EXACTLY this "
+    "path: {script}\nUse Python (standard library only) unless the job clearly needs "
+    "something else. The script must print what it does, never ask questions, and exit "
+    "with a non-zero code and a clear message when something fails. Test it with ONE "
+    "run_command (use a dry-run option if the job changes something important). Then say "
+    "in one sentence whether it works.")
+FIX_SCRIPT_TASK = (
+    "The saved script for this task failed. Task: {task}\nScript: {script}\n"
+    "Output of the failed run:\n{output}\n\nRead the script, fix it with replace_in_file, "
+    "and test it with ONE run_command. Say in one sentence whether it works now.")
+
+
+def task_script_path(agent, t):
+    slug = re.sub(r"[^a-z0-9]+", "_", str(t.get("title", "task")).lower()).strip("_")[:30] or "task"
+    return agent.root / "scripts" / f"task_{slug}_{t['id']}.py"
 
 
 def run_one_task(tasks, t):
-    """Run one saved task with the coding agent. Every change and every command
-    still needs the admin's OK."""
+    """Run one saved task. The first time Bibi does it with the coding agent and
+    then turns it into a script. After that the script just runs, no model
+    needed (and only if it fails does Bibi look at the error). Every change
+    and every command still needs the admin's OK."""
     agent = WorkAgent(client, MODEL, EXTRA, trees=[DATA_DIR], admin=True)
     problem = agent.sync(t.get("folder", ""), t.get("commands"))
     if problem:
         print(f"Can't start this task: {problem}")
         return
+    t.setdefault("id", uuid.uuid4().hex[:6])
+
     def system():
         return (ADMIN_WORK_SYSTEM + f" Current date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
                 + work_rules(agent.root, agent.commands, agent.unrestricted))
@@ -1447,13 +1484,42 @@ def run_one_task(tasks, t):
     print("Each change is shown first and only happens after you type y.\n")
     t["last_run"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     save_tasks(tasks)
+    script = t.get("script")
     try:
-        agent.turn(t["prompt"], system())
-        while True:
-            more = input("\nFollow-up for Bibi (Enter = this task is finished): ").strip()
-            if not more:
-                break
-            agent.turn(more, system())
+        if script and agent.commands and Path(script).is_file():
+            # Automated: just run the saved script, Bibi doesn't have to think.
+            print("This task is automated: running its saved script.")
+            result = agent.run_command(f'"{sys.executable}" "{script}"')
+            print(result)
+            if result.startswith("The person rejected"):
+                print("(Task not run.)")
+                return
+            if result.startswith(("[exit code", "Error:")):
+                print("\nThe script failed, so Bibi will look at the error and repair it.")
+                agent.turn(FIX_SCRIPT_TASK.format(task=t["prompt"], script=script,
+                                                  output=result), system())
+        else:
+            agent.turn(t["prompt"], system())
+            while True:
+                more = input("\nFollow-up for Bibi (Enter = this task is finished): ").strip()
+                if not more:
+                    break
+                agent.turn(more, system())
+            used = list(agent.command_log)
+            if used and agent.commands:
+                target = task_script_path(agent, t)
+                print(f"\nBibi ran {len(used)} command(s) for this task. Now she turns them "
+                      "into a script, so next time it runs by itself.")
+                agent.turn(AUTOMATE_TASK.format(commands="\n".join(used), script=target), system())
+                if target.is_file():
+                    t["script"] = str(target)
+                    print(f"Saved. Next time this task runs the script: {target}")
+                else:
+                    print("Bibi did not make the script this time. She tries again next run.")
+            elif not agent.commands:
+                print("\n(Commands are off for this task, so there is nothing to turn into a script.)")
+            else:
+                print("\n(No commands were needed, so there is no script to make.)")
     except (KeyboardInterrupt, EOFError):
         print("\n(Task stopped, left as it was.)")
         return

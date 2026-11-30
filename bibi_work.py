@@ -23,6 +23,7 @@ a _backups folder inside the work folder.
 """
 import difflib
 import json
+import os
 import shutil
 import subprocess
 from datetime import datetime
@@ -79,6 +80,22 @@ def rules(root, commands, unrestricted=False):
             "explain what you did. The person approves every change before it happens.")
     if not commands:
         text += " You cannot run commands."
+    else:
+        text += (" AUTOMATE, DON'T TYPE: every command costs the person an approval, so "
+                 "never run a job as a series of separate commands. If a job needs two or more "
+                 "commands, or could be needed again, first write ONE script (Python, or a .bat "
+                 "file on Windows) in a 'scripts' subfolder with write_file, then run it with a "
+                 "SINGLE run_command. Before writing a new script, list_files the 'scripts' "
+                 "folder and the work folder and reuse a script that already does the job. "
+                 "Make scripts non-interactive (no questions), print what they do, and exit "
+                 "with an error message when something fails. After running one, tell the person "
+                 "its name so they can run it again themselves.")
+        if (Path(root) / "github_upload.py").is_file():
+            text += (" UPLOADING TO GITHUB: a ready script exists. Run exactly one command: "
+                     "python github_upload.py \"short description of the change\" . Do not run "
+                     "git add, commit or push yourself, and do not write another uploader. If "
+                     "the script prints STOP or ERROR, show that message to the person and "
+                     "stop.")
     return text
 
 
@@ -99,6 +116,7 @@ class WorkAgent:
         self.base = self.root = self.previous = None
         self.commands = False
         self.unrestricted = False
+        self.command_log = []  # commands the person approved and that ran, in order
         self.messages = []        # the work conversation, kept apart from the normal chat
         self.folder_note = ""     # tells the model about a folder switch, once
 
@@ -269,9 +287,16 @@ class WorkAgent:
         print(f"\n--- run_command: {command}")
         if not self.confirm("Run this command?"):
             return "The person rejected the command."
-        r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
-                           text=True, timeout=120)
-        return (r.stdout + r.stderr)[-8000:] or "(no output)"
+        self.command_log.append(command)
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # git must never wait for typing
+        try:
+            r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
+                               text=True, timeout=300, env=env, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return ("Error: the command took longer than 300 seconds and was stopped. "
+                    "It may be waiting for input; use a non-interactive command or script.")
+        out = (r.stdout + r.stderr)[-8000:] or "(no output)"
+        return out if r.returncode == 0 else f"[exit code {r.returncode}]\n{out}"
 
     def _funcs(self):
         funcs = {"list_files": self.list_files, "read_file": self.read_file,
@@ -295,7 +320,8 @@ class WorkAgent:
                    "new": "Replacement text"}, ["path", "old", "new"]),
         ]
         if self.commands:
-            tools.append(_spec("run_command", "Run a shell command in the project folder.",
+            tools.append(_spec("run_command", "Run ONE shell command in the project folder (it is approved by the person). "
+                               "For a job with several steps, write a script file first and run it with one command here.",
                                {"command": "Shell command"}, ["command"]))
         return tools
 
