@@ -474,6 +474,11 @@ def import_legacy():
 
 def pick_user():
     """Ask who is chatting. Returns (path, mem) or None to quit."""
+    web_user = os.getenv("BIBI_WEB_USER")
+    if web_user:  # started by bibi_web.py, which already checked the name and PIN
+        path = profile_path(web_user)
+        mem = load_memory(path) if path.exists() else None
+        return (path, mem) if mem else None
     clear()
     print("==========================================")
     print("   BIBI - your companion who remembers")
@@ -2232,8 +2237,8 @@ def main():
             if picked is None:
                 break
             path, mem = picked
-            if run_session(path, mem) == "quit":
-                print("Bye! Bibi will remember this.")
+            if run_session(path, mem) == "quit" or os.getenv("BIBI_WEB_USER"):
+                print("Bye! Bibi will remember this.")  # on the web, /switch and /exit end the session
                 break
     except (KeyboardInterrupt, EOFError):
         print()
