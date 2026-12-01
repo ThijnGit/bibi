@@ -220,11 +220,25 @@ class App:
         lg.setup = False
         return True, ""
 
+    def can_tasks(self, lg):
+        """Tasks are allowed from the phone with --allow-admin, or for a person whose profile has
+        the "admin" (no folder limit) work right. Tasks still asks for the admin PIN."""
+        if self.allow_admin:
+            return True
+        try:
+            mem = json.loads(profile_file(lg.name).read_text(encoding="utf-8"))
+            work = mem.get("work")
+            return isinstance(work, dict) and str(work.get("folder", "")).strip().lower() == "admin"
+        except (OSError, ValueError, AttributeError):
+            return False
+
     # ----- Bibi process -----
     def start(self, lg, mode):
         modes = {"chat": []}                     # everybody starts with chat only
-        if self.allow_admin:                     # Tasks and Admin: only if the PC was started with --allow-admin
-            modes["tasks"], modes["admin"] = ["tasks"], ["admin"]
+        if self.can_tasks(lg):                   # Tasks: --allow-admin, or the unrestricted "admin" work right
+            modes["tasks"] = ["tasks"]
+        if self.allow_admin:                     # Admin menu: only if the PC was started with --allow-admin
+            modes["admin"] = ["admin"]
         if mode not in modes or lg.setup:
             return False
         with self.lock:
@@ -289,18 +303,18 @@ $('gt').textContent=sp?'Welcome'+(name?', '+name:'')+'!':'Bibi';
 $('gp').textContent=sp?'Choose your own PIN (at least 4 characters).':'Log in with your name and PIN.';
 $('go').textContent=sp?'Save PIN':'Log in';$('pn').placeholder=sp?'New PIN':'PIN';$('pn').value=$('pn2').value='';$('err').textContent='';
 $('pn').autocomplete=sp?'new-password':'current-password';(sp?$('pn'):$('nm')).focus()}
-function showChat(name){$('gate').classList.add('hide');$('chat').classList.remove('hide');$('who').textContent=name;
+function showChat(name,tasks){const tb=$('tb');if(tb)tb.classList.toggle('hide',!tasks);$('gate').classList.add('hide');$('chat').classList.remove('hide');$('who').textContent=name;
 pos=0;log.textContent='Tap Bibi chat to start.';if(!timer)timer=setInterval(poll,500);poll()}
 async function boot(){const d=await fetch('/me').then(r=>r.json()).catch(()=>({}));
-if(!d.user)return showGate();if(d.setup)return showGate(true,d.user);showChat(d.user)}
+if(!d.user)return showGate();if(d.setup)return showGate(true,d.user);showChat(d.user,d.tasks)}
 $('lf').addEventListener('submit',async e=>{e.preventDefault();$('err').textContent='';
 const r=await fetch(setup?'/setpin':'/login',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify(setup?{pin:$('pn').value,pin2:$('pn2').value}:{name:$('nm').value,pin:$('pn').value})}).then(r=>r.json()).catch(()=>({error:'No connection.'}));
 $('pn').value=$('pn2').value='';
 if(r.error){$('err').textContent=r.error;return}
-if(r.setup)return showGate(true,r.user);showChat(r.user)});
+if(r.setup)return showGate(true,r.user);showChat(r.user,r.tasks)});
 $('skip').onclick=async()=>{const r=await fetch('/setpin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:'',pin2:''})}).then(r=>r.json());
-if(r.error){$('err').textContent=r.error;return}showChat(r.user)};
+if(r.error){$('err').textContent=r.error;return}showChat(r.user,r.tasks)};
 async function logout(){await fetch('/logout',{method:'POST'});log.textContent='';showGate()}
 async function start(m){const r=await api('/start',{mode:m});if(r.ok){pos=0;log.textContent=''}}
 function secret(){const t=log.textContent.split('\n').pop();return /\bpin\b[^\n]*:\s*$/i.test(t)}
@@ -382,14 +396,15 @@ def make_handler(app):
                     return self._send(403, "Wrong key.", "text/plain")
                 if not self._authed():
                     return self._send(401, "Open the link that contains ?key=... (see the PC window).", "text/plain")
-                btn = ('<button onclick="start(\'tasks\')">Tasks</button><button onclick="start(\'admin\')">Admin</button>'
-                       if app.allow_admin else "")
+                btn = ('<button id="tb" class="hide" onclick="start(\'tasks\')">Tasks</button>'
+                       + ('<button onclick="start(\'admin\')">Admin</button>' if app.allow_admin else ""))
                 return self._send(200, PAGE.replace("ADMINBTN", btn), "text/html")
             if u.path == "/me":
                 if not self._authed():
                     return self._json({"error": "no access"}, 401)
                 lg = self._who()[1]
-                return self._json({"user": lg.name if lg else None, "setup": bool(lg and lg.setup)})
+                return self._json({"user": lg.name if lg else None, "setup": bool(lg and lg.setup),
+                                   "tasks": bool(lg and app.can_tasks(lg))})
             if u.path == "/out":
                 lg = self._gate()
                 if not lg:
@@ -424,7 +439,7 @@ def make_handler(app):
                 if not ok:
                     return self._json({"error": msg}, 401)
                 lg = app.get(tok)
-                return self._json({"ok": True, "user": lg.name, "setup": setup}, headers=[
+                return self._json({"ok": True, "user": lg.name, "setup": setup, "tasks": app.can_tasks(lg)}, headers=[
                     ("Set-Cookie", f"bibi_session={tok}; Path=/; HttpOnly; SameSite=Strict")])
             if self.path == "/logout":
                 app.logout(self._who()[0] or "")
