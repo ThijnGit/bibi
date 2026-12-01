@@ -170,15 +170,48 @@ def system_prompt() -> str:
 
 
 # ---------- agent loop ----------
+MAX_ROUNDS = 15  # safety limit on tool-call rounds per go (the person can continue)
+LIMIT_NOTE = (
+    "[System note: you have almost used up your tool rounds for this go. Do NOT call "
+    "any more tools. Write a short summary, in the language the person uses: what you "
+    "have done so far (files read, changed or created, commands run), what is still "
+    "left to do, and then ask whether the person wants you to continue.]")
+CONTINUE_NOTE = ("[The person wants you to continue. Tools are available again. "
+                 "Carry on with the remaining work.]")
+
+
 def run_turn(messages):
-    for _ in range(15):  # safety limit on tool-call rounds
-        resp = client.chat.completions.create(
-            model=MODEL, messages=messages, tools=TOOLS)
-        msg = resp.choices[0].message
-        messages.append(msg)
-        if not msg.tool_calls:
-            print(f"\n{msg.content}")
+    while True:
+        if run_rounds(messages):
             return
+        try:
+            answer = input("\nReached the limit of tool rounds for one go. "
+                           "Continue with the task? [y/N]: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes", "j", "ja"):
+            print("(Stopped. You can tell the agent to continue later.)")
+            return
+        messages.append({"role": "user", "content": CONTINUE_NOTE})
+
+
+def run_rounds(messages):
+    """True = task finished. False = limit reached (last round = summary, no tools)."""
+    for i in range(MAX_ROUNDS):
+        last = i == MAX_ROUNDS - 1
+        if last:
+            messages.append({"role": "user", "content": LIMIT_NOTE})
+        kwargs = {} if last else {"tools": TOOLS}
+        resp = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
+        msg = resp.choices[0].message
+        if last or not msg.tool_calls:
+            text = msg.content or ""
+            if last and not text.strip():
+                text = "(Ran out of tool rounds before a summary could be written.)"
+            messages.append({"role": "assistant", "content": text})
+            print(f"\n{text}")
+            return not last
+        messages.append(msg)
         for call in msg.tool_calls:
             name = call.function.name
             try:
@@ -188,7 +221,7 @@ def run_turn(messages):
                 result = f"Error: {e}"
             messages.append({"role": "tool", "tool_call_id": call.id,
                              "content": str(result)})
-    print("\n(stopped: too many tool rounds)")
+    return False
 
 
 def main():

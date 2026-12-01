@@ -3,9 +3,10 @@ r"""
 Bibi's general question memory.
 
 When somebody asks a general question (e.g. "What colour is the sky?"), the
-answer is filed in the BiBi\ folder, one file per keyword:
+answer is filed in the General_Info_BiBi\answers\ folder (next to the program,
+NOT inside Private_Info_BiBi, so git keeps it), one file per keyword:
 
-    BiBi\
+    General_Info_BiBi\answers\
         colour.json     <- every saved question that contains the word "colour"
         sky.json        <- the same question is also filed under "sky"
         ...
@@ -106,6 +107,52 @@ def is_cacheable(question):
 def _jaccard(a, b):
     a, b = set(a), set(b)
     return len(a & b) / len(a | b) if a | b else 0.0
+
+
+def migrate_folder(old, new):
+    """Move answer files from an older folder into `new`. Safe to run at every
+    start: it does nothing when `old` is gone, and it never loses an answer.
+
+    A file that already exists in `new` is merged (entries are keyed by id; the
+    one already in `new` wins). The old file is only deleted after the new one
+    was written. Files that don't look like answer files are left alone.
+    Returns the number of files moved."""
+    old, new = Path(old), Path(new)
+    if not old.is_dir() or old.resolve() == new.resolve():
+        return 0
+
+    def read_entries(path):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        entries = data["entries"]
+        if not isinstance(entries, dict):
+            raise ValueError("entries is not a dict")
+        return entries
+
+    moved = 0
+    for src in sorted(old.glob("*.json")):
+        try:
+            entries = read_entries(src)
+        except Exception:
+            continue                      # not one of ours, or broken: leave it
+        dst = new / src.name
+        merged = dict(entries)
+        if dst.exists():
+            try:
+                merged.update(read_entries(dst))   # what is already in `new` wins
+            except Exception:
+                continue                  # can't read the target: don't risk it
+        new.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"entries": merged}, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(dst)
+        src.unlink()
+        moved += 1
+    try:
+        old.rmdir()                       # only works if it is empty now
+    except OSError:
+        pass
+    return moved
 
 
 class QAMemory:

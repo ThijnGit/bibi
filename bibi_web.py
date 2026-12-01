@@ -60,6 +60,9 @@ def profile_file(name):
     return USERS / f"user_{slugify(name)}.json"
 
 
+BUSY_ON, BUSY_OFF = "\x11", "\x12"   # bibi.py prints these when it starts / stops answering
+
+
 class Session:
     """One running Bibi process and everything it printed so far."""
 
@@ -72,6 +75,7 @@ class Session:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, bufsize=0)
         self.text = ""
+        self.busy = False      # Bibi is answering right now
         self.base = 0          # characters dropped from the start when the buffer got too long
         self.lock = threading.Lock()
         threading.Thread(target=self._read, daemon=True).start()
@@ -83,10 +87,14 @@ class Session:
             if not chunk:
                 break
             self._add(dec.decode(chunk).replace("\r\n", "\n").replace("\r", "\n"))
-        self._add("\n[Bibi has stopped. Tap Bibi chat to start again.]\n")
+        self.busy = False
+        self._add("\n[Bibi has stopped. Tap Chat to start again.]\n")
 
     def _add(self, s):
         s = ANSI.sub("", s)
+        if BUSY_ON in s or BUSY_OFF in s:
+            self.busy = s.rfind(BUSY_ON) > s.rfind(BUSY_OFF)
+            s = s.replace(BUSY_ON, "").replace(BUSY_OFF, "")
         with self.lock:
             self.text += s
             if len(self.text) > MAX_BUFFER:
@@ -99,7 +107,7 @@ class Session:
     def send(self, line, echo=True):
         if not self.alive():
             return False
-        if echo:
+        if echo and not self.busy:   # while Bibi answers, bibi.py shows the line itself, in the right place
             self._add(line + "\n")
         try:
             self.proc.stdin.write((line + "\n").encode("utf-8"))
@@ -220,6 +228,10 @@ class App:
         lg.setup = False
         return True, ""
 
+    def agenda_ok(self):
+        """Agenda mode is offered when the admin put the Google client file in place."""
+        return (DATA / "agenda" / "client_secret.json").is_file()
+
     def can_tasks(self, lg):
         """Tasks are allowed from the phone with --allow-admin, or for a person whose profile has
         the "admin" (no folder limit) work right. Tasks still asks for the admin PIN."""
@@ -235,6 +247,8 @@ class App:
     # ----- Bibi process -----
     def start(self, lg, mode):
         modes = {"chat": []}                     # everybody starts with chat only
+        if self.agenda_ok():                     # Agenda: Google Calendar (needs the client file, see AGENDA_SETUP.md)
+            modes["agenda"] = ["agenda"]
         if self.can_tasks(lg):                   # Tasks: --allow-admin, or the unrestricted "admin" work right
             modes["tasks"] = ["tasks"]
         if self.allow_admin:                     # Admin menu: only if the PC was started with --allow-admin
@@ -244,87 +258,115 @@ class App:
         with self.lock:
             if lg.session:
                 lg.session.stop()
-            lg.session = Session(modes[mode], self.script, user=lg.name if mode == "chat" else None)
+            lg.session = Session(modes[mode], self.script, user=lg.name if mode in ("chat", "agenda") else None)
             lg.mode = mode
         return True
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d6e68">
 <title>Bibi</title><style>
-:root{--bg:#fff;--fg:#1b1b1f;--card:#f2f2f6;--acc:#5b5bd6;--line:#d9d9e0}
-@media(prefers-color-scheme:dark){:root{--bg:#101014;--fg:#ececf1;--card:#1b1b22;--line:#2c2c36}}
+:root{color-scheme:light dark;--bg:#e9f0ee;--panel:#f8fbfa;--bot:#fff;--ink:#14302b;--mut:#4b6862;--acc:#1d6e68;--on:#fff;--line:#cfdcd8;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1817;--panel:#132321;--bot:#172a28;--ink:#e2eeeb;--mut:#8aa8a1;--acc:#4fbfb1;--on:#07201d;--line:#223936;--bad:#ff8a80}}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
-body{background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;display:flex;flex-direction:column;
-padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header{display:flex;gap:6px;padding:8px;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:center}
-button{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font:inherit}
-button.p{background:var(--acc);color:#fff;border-color:var(--acc)}
-input{font:inherit;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--fg);min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 ui-rounded,"Avenir Next","Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:9px 14px;cursor:pointer}
+button.p{background:var(--acc);color:var(--on);border-color:var(--acc);font-weight:600}
+input{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .hide{display:none!important}
-#gate{flex:1;display:flex;align-items:center;justify-content:center;padding:16px}
-#gate form{width:100%;max-width:320px;display:flex;flex-direction:column;gap:10px}
-#gate h1{margin:0 0 4px;font-size:22px}#gate p{margin:0;opacity:.7;font-size:14px}
-#err{color:#d33;min-height:1.2em;font-size:14px}
+#gate{flex:1;display:flex;align-items:center;justify-content:center;padding:20px}
+#gate form{width:100%;max-width:340px;background:var(--panel);border:1px solid var(--line);border-radius:22px;padding:26px 22px;display:flex;flex-direction:column;gap:12px}
+#gate h1{margin:0;font-size:28px;line-height:1.2}#gate p{margin:0 0 4px;color:var(--mut);font-size:15px}
+#err{color:var(--bad);min-height:1.3em;font-size:14px}
 #chat{flex:1;display:flex;flex-direction:column;min-height:0}
-#log{flex:1;overflow:auto;margin:0;padding:10px;white-space:pre-wrap;word-wrap:break-word;
-font:14px ui-monospace,Menlo,Consolas,monospace}
-#bar{display:flex;gap:6px;padding:8px;border-top:1px solid var(--line)}
-#in{flex:1}
-#quick{display:flex;gap:6px;padding:0 8px 8px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+#dot{width:9px;height:9px;border-radius:50%;background:var(--mut);opacity:.5}#dot.on{background:var(--acc);opacity:1}
+.brand{font-size:19px;font-weight:700}
+#who{margin-left:auto;color:var(--mut);font-size:14px}
+header .ghost{background:none;border-color:transparent;color:var(--mut);padding:6px 8px;font-size:14px}
+#tabs{order:5;width:100%;display:flex;gap:2px;background:var(--bg);border-radius:13px;padding:3px}
+#tabs button{flex:1;border:0;background:none;color:var(--mut);font-weight:600;padding:7px 12px;border-radius:10px}
+#tabs button.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.14)}
+#log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:16px max(14px,calc((100% - 720px)/2))}
+.me,.bot{white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 14px}
+.me{align-self:flex-end;max-width:85%;background:var(--acc);color:var(--on);border-radius:18px 18px 4px 18px}
+.bot a{color:var(--acc);word-break:break-all}
+.bot{align-self:flex-start;max-width:92%;background:var(--bot);border:1px solid var(--line);border-radius:18px 18px 18px 4px}
+.plain .bot{align-self:stretch;max-width:100%;border-radius:12px;font:13.5px/1.45 ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+.note{align-self:flex-start;color:var(--mut);font-size:13px;padding:0 6px}
+.hint{margin:auto;color:var(--mut);text-align:center}
+#bar{display:flex;align-items:center;gap:8px;padding:10px max(14px,calc((100% - 720px)/2)) 12px;background:var(--panel);border-top:1px solid var(--line)}
+#in{flex:1;border-radius:24px;padding:12px 18px}
+#sd,#stop{width:46px;height:46px;padding:0;border-radius:50%;display:flex;align-items:center;justify-content:center;flex:none}
+#sd svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+#stop svg{width:18px;height:18px;fill:currentColor}
 </style></head><body>
 <div id="gate" class="hide"><form id="lf">
 <h1 id="gt">Bibi</h1><p id="gp">Log in with your name and PIN.</p>
 <input id="nm" placeholder="Your name" autocomplete="username" autocapitalize="none">
 <input id="pn" type="password" placeholder="PIN" autocomplete="current-password">
 <input id="pn2" type="password" placeholder="Repeat PIN" class="hide" autocomplete="new-password">
-<div id="err"></div>
+<div id="err" role="alert"></div>
 <button class="p" type="submit" id="go">Log in</button>
 <button type="button" id="skip" class="hide">Skip (no PIN)</button>
 </form></div>
 <div id="chat" class="hide">
-<header><button onclick="start('chat')">Bibi chat</button>
-ADMINBTN<span id="st" style="margin-left:auto;opacity:.6;font-size:13px"></span>
-<span id="who" style="opacity:.8;font-size:13px"></span><button onclick="logout()">Log out</button></header>
-<pre id="log">Tap Bibi chat to start.</pre>
-<div id="quick"><button onclick="q('y')">y</button><button onclick="q('n')">n</button>
-<button onclick="q('')">Enter</button><button onclick="q('/back')">/back</button><button onclick="q('/work')">/work</button></div>
-<div id="bar"><input id="in" autocomplete="off" autocapitalize="none" placeholder="Type here">
-<button class="p" onclick="send()">Send</button></div></div>
+<header><span id="dot" title="Bibi has stopped"></span><span class="brand">Bibi</span>
+<span id="who"></span><button class="ghost" onclick="logout()">Log out</button>
+<nav id="tabs"><button data-m="chat" onclick="start('chat')">Chat</button>ADMINBTN</nav></header>
+<div id="log" aria-live="polite"></div>
+<div id="bar"><input id="in" autocomplete="off" autocapitalize="none" placeholder="Message Bibi" aria-label="Message">
+<button id="stop" class="hide" onclick="send('/stop')" aria-label="Stop Bibi" title="Stop"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/></svg></button>
+<button class="p" id="sd" onclick="send()" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div></div>
 <script>
 const $=id=>document.getElementById(id);
-let pos=0,busy=false,timer=null,setup=false;
-const log=$('log'),inp=$('in'),st=$('st');
+let pos=0,busy=false,timer=null,setup=false,raw='',shown='',mode='chat',first=true;
+const log=$('log'),inp=$('in'),dot=$('dot');
 async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
 if(r.status==401||r.status==403){const d=await r.json().catch(()=>({}));if(d.error==='login')showGate();throw 0}return r.json()}
-function showGate(sp,name){clearInterval(timer);timer=null;$('chat').classList.add('hide');$('gate').classList.remove('hide');
+function showGate(sp,name){clearInterval(timer);timer=null;raw='';$('chat').classList.add('hide');$('gate').classList.remove('hide');
 setup=!!sp;$('pn2').classList.toggle('hide',!sp);$('skip').classList.toggle('hide',!sp);$('nm').classList.toggle('hide',!!sp);
 $('gt').textContent=sp?'Welcome'+(name?', '+name:'')+'!':'Bibi';
 $('gp').textContent=sp?'Choose your own PIN (at least 4 characters).':'Log in with your name and PIN.';
 $('go').textContent=sp?'Save PIN':'Log in';$('pn').placeholder=sp?'New PIN':'PIN';$('pn').value=$('pn2').value='';$('err').textContent='';
 $('pn').autocomplete=sp?'new-password':'current-password';(sp?$('pn'):$('nm')).focus()}
-function showChat(name,tasks){const tb=$('tb');if(tb)tb.classList.toggle('hide',!tasks);$('gate').classList.add('hide');$('chat').classList.remove('hide');$('who').textContent=name;
-pos=0;log.textContent='Tap Bibi chat to start.';if(!timer)timer=setInterval(poll,500);poll()}
+function setMode(m){mode=m||'chat';document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));log.classList.toggle('plain',mode==='tasks'||mode==='admin');shown='\0'}
+function render(){if(raw===shown)return;shown=raw;const box=document.createDocumentFragment(),re=/^(?:You: |agenda> )(.*)$/gm;let last=0,m,n=0;
+const add=(cls,t)=>{const d=document.createElement('div');d.className=cls;if(cls==='bot')t.split(/(https?:\/\/[^\s]+)/).forEach(p=>{if(/^https?:\/\//.test(p)){const a=document.createElement('a');a.href=p;a.target='_blank';a.rel='noopener';a.textContent=p;d.appendChild(a)}else d.appendChild(document.createTextNode(p))});else d.textContent=t;box.appendChild(d);n++};
+const bot=t=>{t=t.replace(/^\s+/,'').replace(/\s+$/,'');const k=t.match(/^\((using [^)\n]*)\)\s*/);if(k){add('note',k[1]);t=t.slice(k[0].length)}if(t)add('bot',t.replace(/^Bibi:\s?/,''))};
+while((m=re.exec(raw))){bot(raw.slice(last,m.index));if(m[1].trim())add('me',m[1]);last=m.index+m[0].length}
+bot(raw.slice(last));
+if(!n)add('hint','Starting Bibi...');
+log.replaceChildren(box)}
+function showChat(name,tasks,m,agenda){const tb=$('tb');if(tb)tb.classList.toggle('hide',!tasks);const ab=$('ab');if(ab)ab.classList.toggle('hide',!agenda);
+$('tabs').classList.toggle('hide',document.querySelectorAll('#tabs button:not(.hide)').length<2);
+$('gate').classList.add('hide');$('chat').classList.remove('hide');$('who').textContent=name;
+raw='';first=true;pos=0;setMode(m);render();if(!timer)timer=setInterval(poll,500);poll()}
 async function boot(){const d=await fetch('/me').then(r=>r.json()).catch(()=>({}));
-if(!d.user)return showGate();if(d.setup)return showGate(true,d.user);showChat(d.user,d.tasks)}
+if(!d.user)return showGate();if(d.setup)return showGate(true,d.user);showChat(d.user,d.tasks,d.mode,d.agenda)}
 $('lf').addEventListener('submit',async e=>{e.preventDefault();$('err').textContent='';
 const r=await fetch(setup?'/setpin':'/login',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify(setup?{pin:$('pn').value,pin2:$('pn2').value}:{name:$('nm').value,pin:$('pn').value})}).then(r=>r.json()).catch(()=>({error:'No connection.'}));
 $('pn').value=$('pn2').value='';
 if(r.error){$('err').textContent=r.error;return}
-if(r.setup)return showGate(true,r.user);showChat(r.user,r.tasks)});
+if(r.setup)return showGate(true,r.user);showChat(r.user,r.tasks,r.mode,r.agenda)});
 $('skip').onclick=async()=>{const r=await fetch('/setpin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:'',pin2:''})}).then(r=>r.json());
-if(r.error){$('err').textContent=r.error;return}showChat(r.user,r.tasks)};
-async function logout(){await fetch('/logout',{method:'POST'});log.textContent='';showGate()}
-async function start(m){const r=await api('/start',{mode:m});if(r.ok){pos=0;log.textContent=''}}
-function secret(){const t=log.textContent.split('\n').pop();return /\bpin\b[^\n]*:\s*$/i.test(t)}
+if(r.error){$('err').textContent=r.error;return}showChat(r.user,r.tasks,r.mode,r.agenda)};
+async function logout(){await fetch('/logout',{method:'POST'});raw='';showGate()}
+async function start(m){const r=await api('/start',{mode:m});if(r.ok){pos=0;raw='';setMode(m);render()}}
+function secret(){const t=raw.split('\n').pop();return /\bpin\b[^\n]*:\s*$/i.test(t)}
 async function send(v){const txt=v===undefined?inp.value:v,s=secret();if(v===undefined)inp.value='';await api('/send',{text:txt,secret:s});poll()}
-function q(v){send(v)}
 inp.addEventListener('keydown',e=>{if(e.key==='Enter')send()});
 async function poll(){if(busy)return;busy=true;try{const d=await api('/out?pos='+pos);
-if(d.reset){pos=0;log.textContent=''}
-if(d.text){const atEnd=log.scrollHeight-log.scrollTop-log.clientHeight<80;log.textContent+=d.text;if(atEnd)log.scrollTop=log.scrollHeight}
-pos=d.pos;st.textContent=d.alive?'● running':'○ stopped';inp.type=secret()?'password':'text'}catch(e){}busy=false}
+if(d.reset){pos=0;raw=''}
+if(d.text)raw+=d.text;
+pos=d.pos;dot.classList.toggle('on',d.alive);dot.title=d.alive?'Bibi is running':'Bibi has stopped';
+const atEnd=log.scrollHeight-log.scrollTop-log.clientHeight<80;render();if(atEnd)log.scrollTop=log.scrollHeight;
+const s=secret(),b=!!d.busy;$('stop').classList.toggle('hide',!b);inp.type=s?'password':'text';inp.placeholder=s?'PIN':(b?'Add to this, or tap stop':(mode==='chat'?'Message Bibi':(mode==='agenda'?'Ask about your agenda':'Type here')));
+if(first){first=false;if(!d.alive&&!raw)start('chat')}}catch(e){}busy=false}
 boot();
 </script></body></html>"""
 
@@ -396,28 +438,30 @@ def make_handler(app):
                     return self._send(403, "Wrong key.", "text/plain")
                 if not self._authed():
                     return self._send(401, "Open the link that contains ?key=... (see the PC window).", "text/plain")
-                btn = ('<button id="tb" class="hide" onclick="start(\'tasks\')">Tasks</button>'
-                       + ('<button onclick="start(\'admin\')">Admin</button>' if app.allow_admin else ""))
+                btn = ('<button id="ab" data-m="agenda" class="hide" onclick="start(\'agenda\')">Agenda</button>'
+                       '<button id="tb" data-m="tasks" class="hide" onclick="start(\'tasks\')">Tasks</button>'
+                       + ('<button data-m="admin" onclick="start(\'admin\')">Admin</button>' if app.allow_admin else ""))
                 return self._send(200, PAGE.replace("ADMINBTN", btn), "text/html")
             if u.path == "/me":
                 if not self._authed():
                     return self._json({"error": "no access"}, 401)
                 lg = self._who()[1]
                 return self._json({"user": lg.name if lg else None, "setup": bool(lg and lg.setup),
-                                   "tasks": bool(lg and app.can_tasks(lg))})
+                                   "tasks": bool(lg and app.can_tasks(lg)), "agenda": app.agenda_ok(),
+                                   "mode": lg.mode if lg else None})
             if u.path == "/out":
                 lg = self._gate()
                 if not lg:
                     return
                 s = lg.session
                 if not s:
-                    return self._json({"text": "", "pos": 0, "alive": False})
+                    return self._json({"text": "", "pos": 0, "alive": False, "busy": False})
                 try:
                     pos = int(parse_qs(u.query).get("pos", ["0"])[0] or 0)
                 except ValueError:
                     pos = 0
                 text, new = s.since(pos)
-                return self._json({"text": text, "pos": new, "alive": s.alive(), "reset": pos > new})
+                return self._json({"text": text, "pos": new, "alive": s.alive(), "busy": s.busy and s.alive(), "reset": pos > new})
             self._send(404, "Not found", "text/plain")
 
         def do_POST(self):
@@ -439,7 +483,7 @@ def make_handler(app):
                 if not ok:
                     return self._json({"error": msg}, 401)
                 lg = app.get(tok)
-                return self._json({"ok": True, "user": lg.name, "setup": setup, "tasks": app.can_tasks(lg)}, headers=[
+                return self._json({"ok": True, "user": lg.name, "setup": setup, "tasks": app.can_tasks(lg), "agenda": app.agenda_ok(), "mode": None}, headers=[
                     ("Set-Cookie", f"bibi_session={tok}; Path=/; HttpOnly; SameSite=Strict")])
             if self.path == "/logout":
                 app.logout(self._who()[0] or "")

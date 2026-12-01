@@ -29,9 +29,18 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+from bibi_llm import ensure_loaded
+
 SKIP = {".git", "node_modules", "vendor", "__pycache__", ".venv", "_backups"}
 ANYWHERE = "admin"  # typed as the work folder: no folder limit at all
-MAX_ROUNDS = 15  # safety limit on tool-call rounds per task
+MAX_ROUNDS = 15  # safety limit on tool-call rounds per go (the person can continue)
+LIMIT_NOTE = (
+    "[System note: you have almost used up your tool rounds for this go. Do NOT call "
+    "any more tools. Write a short summary, in the language the person uses: what you "
+    "have done so far (files read, changed or created, commands run), what is still "
+    "left to do, and then ask whether the person wants you to continue.]")
+CONTINUE_NOTE = ("[The person wants you to continue. Tools are available again. "
+                 "Carry on with the remaining work.]")
 
 
 def check_base(base, trees, flats):
@@ -68,7 +77,7 @@ def check_unrestricted(trees):
     return None
 
 
-def rules(root, commands, unrestricted=False):
+def rules(root, commands, unrestricted=False, scripts_dir=None):
     """Instructions added to Bibi's normal system prompt while working."""
     reach = ("You can reach files anywhere on this device (use full paths outside "
              "this folder), except Bibi's own stored data." if unrestricted
@@ -78,15 +87,17 @@ def rules(root, commands, unrestricted=False):
             "Always read a file before editing it. Prefer replace_in_file for small "
             "changes. Make the smallest change that solves the task, then briefly "
             "explain what you did. The person approves every change before it happens.")
+    where = (f"this private folder: {scripts_dir} (never in the project's own 'scripts' folder)"
+             if scripts_dir else "a 'scripts' subfolder")
     if not commands:
         text += " You cannot run commands."
     else:
         text += (" AUTOMATE, DON'T TYPE: every command costs the person an approval, so "
                  "never run a job as a series of separate commands. If a job needs two or more "
                  "commands, or could be needed again, first write ONE script (Python, or a .bat "
-                 "file on Windows) in a 'scripts' subfolder with write_file, then run it with a "
-                 "SINGLE run_command. Before writing a new script, list_files the 'scripts' "
-                 "folder and the work folder and reuse a script that already does the job. "
+                 f"file on Windows) in {where} with write_file, then run it with a "
+                 f"SINGLE run_command. Before writing a new script, list_files {where} "
+                 "and the work folder and reuse a script that already does the job. "
                  "Make scripts non-interactive (no questions), print what they do, and exit "
                  "with an error message when something fails. After running one, tell the person "
                  "its name so they can run it again themselves.")
@@ -107,9 +118,57 @@ def _spec(name, desc, props, required):
             "required": required}}}
 
 
+class CommandApprovals:
+    """Commands one person already approved, remembered per folder, so the same command in the
+    same folder is not asked again. One private file per person, in Bibi's stored data (the
+    file tools can't reach it, so Bibi can't approve things for herself)."""
+    MAX = 200
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return [x for x in data if isinstance(x, list) and len(x) == 2] if isinstance(data, list) else []
+
+    def _save(self, items):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items[-self.MAX:], ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def has(self, folder, command):
+        return [str(folder), command.strip()] in self._load()
+
+    def add(self, folder, command):
+        items, entry = self._load(), [str(folder), command.strip()]
+        if entry not in items:
+            self._save(items + [entry])
+
+    def items(self):
+        return self._load()
+
+    def forget(self, number):
+        items = self._load()
+        if 1 <= number <= len(items):
+            removed = items.pop(number - 1)
+            self._save(items)
+            return removed
+        return None
+
+    def clear(self):
+        self._save([])
+
+
 class WorkAgent:
-    def __init__(self, client, model, extra, trees=(), flats=(), admin=False):
+    def __init__(self, client, model, extra, trees=(), flats=(), admin=False, allow=(), approvals=None):
         self.client, self.model, self.extra = client, model, extra
+        self.approvals = approvals  # CommandApprovals of the person working, or None
+        # folders inside Bibi's stored data that the agent may still use (private task scripts)
+        self.allow = [Path(a).resolve() for a in allow]
         self.admin = admin
         self.trees = [Path(t).resolve() for t in trees]
         self.flats = [Path(f).resolve() for f in flats]
@@ -184,7 +243,12 @@ class WorkAgent:
         return f"Working folder is now {self.root}"
 
     # ----- safety -----
+    def _allowed(self, p):
+        return any(p == a or a in p.parents for a in self.allow)
+
     def _protected(self, p):
+        if self._allowed(p):
+            return False  # an exception the program made on purpose, e.g. the private task scripts
         if any(p == t or t in p.parents for t in self.trees):
             return True  # Bibi's stored data is always off limits
         # Bibi's program files are off limits too, except with the "admin"
@@ -193,7 +257,8 @@ class WorkAgent:
 
     def safe(self, path):
         p = (self.root / path).resolve()
-        if not self.unrestricted and p != self.root and self.root not in p.parents:
+        if (not self.unrestricted and p != self.root and self.root not in p.parents
+                and not self._allowed(p)):
             raise ValueError("Path is outside the work folder")
         if self._protected(p):
             raise ValueError("Bibi's own files are off limits")
@@ -285,8 +350,16 @@ class WorkAgent:
         if not self.commands:
             return "Not allowed: this person has no permission to run commands."
         print(f"\n--- run_command: {command}")
-        if not self.confirm("Run this command?"):
-            return "The person rejected the command."
+        if self.approvals and self.approvals.has(self.root, command):
+            print("(you approved this exact command in this folder before, running it)")
+        else:
+            if not self.confirm("Run this command?"):
+                return "The person rejected the command."
+            if self.approvals:
+                try:
+                    self.approvals.add(self.root, command)  # remember it for next time
+                except OSError as e:
+                    print(f"(could not remember this approval: {e})")
         self.command_log.append(command)
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # git must never wait for typing
         try:
@@ -347,14 +420,43 @@ class WorkAgent:
     def _loop(self):
         funcs = self._funcs()
         tools = self._tools()
-        for _ in range(MAX_ROUNDS):
-            resp = self.client.chat.completions.create(
-                model=self.model, messages=self.messages, tools=tools, **self.extra)
-            msg = resp.choices[0].message
-            self.messages.append(msg)
-            if not msg.tool_calls:
-                print(f"\nBibi: {msg.content}")
+        while True:
+            if self._rounds(funcs, tools):
                 return
+            # Round limit reached and Bibi has summed up what she did so far.
+            # Let the person decide whether she carries on.
+            try:
+                answer = input("\nBibi reached the limit of tool rounds for one go. "
+                               "Continue with the task? [y/N]: ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in ("y", "yes", "j", "ja"):
+                print("(Stopped. You can tell Bibi to continue later.)")
+                return
+            self.messages.append({"role": "user", "content": CONTINUE_NOTE})
+
+    def _rounds(self, funcs, tools):
+        """Up to MAX_ROUNDS model calls. True = the task is finished. False = the
+        limit was reached (the last round has no tools and ends in a summary)."""
+        for i in range(MAX_ROUNDS):
+            last = i == MAX_ROUNDS - 1
+            if last:
+                # Nearly out of rounds: no more tools, write a summary instead.
+                self.messages.append({"role": "user", "content": LIMIT_NOTE})
+            kwargs = {} if last else {"tools": tools}
+            ensure_loaded(self.model)  # coding model: loaded with our settings the first time
+            resp = self.client.chat.completions.create(
+                model=self.model, messages=self.messages, **kwargs, **self.extra)
+            msg = resp.choices[0].message
+            if last or not msg.tool_calls:
+                text = msg.content or ""
+                if last and not text.strip():
+                    text = "(I ran out of tool rounds before I could write a summary.)"
+                # Store plain text only: a stray tool call here would have no answer.
+                self.messages.append({"role": "assistant", "content": text})
+                print(f"\nBibi: {text}")
+                return not last
+            self.messages.append(msg)
             for call in msg.tool_calls:
                 name = call.function.name
                 try:
@@ -364,4 +466,4 @@ class WorkAgent:
                     result = f"Error: {e}"
                 self.messages.append({"role": "tool", "tool_call_id": call.id,
                                       "content": str(result)})
-        print("\n(stopped: too many tool rounds)")
+        return False

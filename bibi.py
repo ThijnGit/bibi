@@ -15,8 +15,10 @@ Env vars:
     LLM_URL          default http://localhost:1234/v1
     LLM_MODEL        model ID from LM Studio
     LLM_REASONING    optional: low / medium / high / none
-    BIBI_DATA        folder for all saved data (default: C:\Tools\Private_Info_BiBi)
-                     profiles go in its users\ subfolder
+    BIBI_DATA        folder for all PRIVATE data (default: C:\Tools\Private_Info_BiBi)
+                     profiles go in its users\ subfolder. Not kept by git.
+    BIBI_GENERAL     folder for the GENERAL answers everybody shares (default:
+                     General_Info_BiBi next to this program). Kept by git.
     BIBI_SHOW_USERS  set to 1 to list existing names at the login screen
 
 'python bibi.py admin' (ai bibi admin) is for the ADMIN. It asks for the admin
@@ -24,7 +26,10 @@ PIN (set the first time) and lets you change Bibi's general behaviour for
 everyone: add, edit or remove the personalities people can choose from, set the
 default personality and general style, review or edit the stored general
 answers, review the helper functions Bibi writes to fetch live data (weather,
-news, prices; they only run after the admin approved them), and create or
+news, prices; they only run after the admin approved them). Each helper is PUBLIC (general info
+for everyone, no file access) or PRIVATE (needs one person's files or data: only
+that person can use it, read-only inside their work folder); Bibi proposes the
+scope, the program double-checks it, the admin can change it, and create or
 manage people's profiles, including who may use work mode. Only admin mode adds
 personalities or profiles; people just choose from what exists.
 Personalities are plain files in DATA\personalities\ too.
@@ -55,6 +60,9 @@ Commands while chatting:
     /setup           pick your own personality, adaptation and style in one go
     /work            work mode: let Bibi read and change files in your project folder
                      (only if the admin gave you the right)
+    /agenda          agenda mode: Bibi sees your Google Calendar, summarizes your day,
+                     week or month and adds events (see bibi_agenda.py, AGENDA_SETUP.md).
+                     Ask about your agenda in normal chat and she offers to open it.
     /place CITY      your home town, used for local questions like the weather
     /personality     choose a ready-made personality (/personality N, or none)
     /adapt on|off    let Bibi adapt to how you write and talk (/adapt reset forgets it)
@@ -64,28 +72,43 @@ Commands while chatting:
     /switch          save, clear the screen and let someone else log in
     /exit            save what was learned and quit
 """
+import builtins
+import collections
 import getpass
 import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import shutil
 import sys
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from openai import OpenAI
 
-from bibi_qa import LIVE_WORDS, QAMemory, is_cacheable, tokens
-from bibi_skills import SkillStore, lint, parse_skill
-from bibi_work import WorkAgent, check_base, rules as work_rules
+from bibi_agenda import AgendaAgent, run_agenda, wants_agenda
+from bibi_llm import CODE_MODEL, ensure_loaded
+from bibi_qa import LIVE_WORDS, QAMemory, is_cacheable, migrate_folder, tokens
+from bibi_skills import SkillStore, classify, lint, parse_skill, uses_files
+from bibi_work import CommandApprovals, WorkAgent, check_base, rules as work_rules
 
 BASE_URL = os.getenv("LLM_URL", "http://localhost:1234/v1")
 MODEL = os.getenv("LLM_MODEL", "local-model")
+# Coding questions and work mode go to a coding model. Set LLM_CODE_MODEL to another
+# LM Studio model ID, or to an empty value to use the normal model for everything.
+# (CODE_MODEL comes from bibi_llm.py, which also loads it with context length 16384
+# and GPU offload 32 the first time it is needed.)
+WORK_MODEL = CODE_MODEL or MODEL
+# Agenda mode is about planning and language, not code: it uses the normal model
+# (Gemma). Set LLM_AGENDA_MODEL to use another model for it.
+AGENDA_MODEL = os.getenv("LLM_AGENDA_MODEL", "").strip() or MODEL
 DATA_DIR = Path(os.getenv("BIBI_DATA") or r"C:\Tools\Private_Info_BiBi")
 USERS_DIR = DATA_DIR / "users"          # one file per person
+TASK_SCRIPTS_DIR = USERS_DIR / "scripts"  # scripts Bibi makes for admin tasks: private, never in a project folder
 LEGACY_FILE = Path(__file__).with_name("bibi_memory.json")  # from the single-user version
 MAX_FACTS_IN_PROMPT = 60
 MAX_SUMMARIES = 5
@@ -99,8 +122,12 @@ MIN_VOTES = int(os.getenv("BIBI_MIN_VOTES", "3"))  # people needed before Bibi a
 GENERAL_FILE = DATA_DIR / "general.json"   # default personality + general style
 ADMIN_FILE = DATA_DIR / "admin.json"       # admin PIN
 
-# General questions and answers live in DATA_DIR\BiBi\, one file per keyword.
-qa = QAMemory(DATA_DIR / "BiBi")
+# General questions and answers are shared by everybody and contain nothing personal,
+# so they do NOT live in DATA_DIR (Private_Info_BiBi is in .gitignore). They live in
+# General_Info_BiBi\answers\ next to this program, one file per keyword.
+GENERAL_DIR = Path(os.getenv("BIBI_GENERAL") or Path(__file__).resolve().parent / "General_Info_BiBi")
+OLD_QA_DIR = DATA_DIR / "BiBi"           # where earlier versions kept them
+qa = QAMemory(GENERAL_DIR / "answers")
 MAX_PENDING = 10   # most answers filed per save, so quitting stays quick
 QA_SYSTEM = (
     "Answer the question briefly and factually in 1-4 sentences, in the same "
@@ -119,6 +146,7 @@ SKILL_SYSTEM = (
     "KEYWORDS: 5 to 10 lowercase words, English and Dutch, that appear in "
     "questions this helper can answer (for example: weather, forecast, weer)\n"
     "DESCRIPTION: one short sentence\n"
+    "SCOPE: public or private (see the rules)\n"
     "```python\n"
     "def run(question, place=\"\"):\n"
     "    ...\n"
@@ -139,7 +167,17 @@ SKILL_SYSTEM = (
     "- Always pass a timeout to urlopen. Catch every error and return a short "
     "message instead of raising.\n"
     "- Return a short plain-text summary of the facts, not JSON.\n"
-    "- No file access, no open(), eval(), exec(), os or subprocess."
+    "- SCOPE public: the helper only fetches general information from the internet "
+    "that is the same for everybody (weather, news, prices, scores, the time). "
+    "SCOPE private: it needs a local file or folder, or anything that belongs to one "
+    "person (their notes, documents, spreadsheets, agenda, accounts). When unsure, "
+    "choose private.\n"
+    "- A PUBLIC helper has no file access at all and no open().\n"
+    "- A PRIVATE helper may READ files, only with open(name) in read mode, csv, "
+    "pathlib, glob, fnmatch or os.path (also allowed). Take the file name from the "
+    "question; relative names are inside the person's own folder. Never write, move "
+    "or delete anything.\n"
+    "- Never use eval(), exec(), os (except os.path) or subprocess."
 )
 
 PERSONA = (
@@ -154,6 +192,22 @@ PERSONA = (
 )
 
 client = OpenAI(base_url=BASE_URL, api_key="local")
+
+
+# Every request goes through ensure_loaded(), so switching between Gemma and Qwen always
+# unloads/loads the right model first - also for the small helper calls (agenda check,
+# learning, Q&A, skills) that used to talk to Gemma while Qwen was still loaded.
+_raw_create = client.chat.completions.create
+
+
+def _create_with_swap(*args, **kwargs):
+    m = kwargs.get("model")
+    if m:
+        ensure_loaded(m)
+    return _raw_create(*args, **kwargs)
+
+
+client.chat.completions.create = _create_with_swap
 EXTRA = {}
 if os.getenv("LLM_REASONING"):
     EXTRA["reasoning_effort"] = os.getenv("LLM_REASONING")
@@ -170,6 +224,11 @@ def clear():
 def slugify(name):
     s = "".join(c.lower() if c.isalnum() else "_" for c in name.strip())
     return "_".join(p for p in s.split("_") if p)[:40]
+
+
+def approvals_for(name):
+    """The commands this person approved before (private, one file per person)."""
+    return CommandApprovals(USERS_DIR / "approved_commands" / f"{slugify(name)}.json")
 
 
 def profile_path(name):
@@ -881,10 +940,10 @@ def admin_work_rights(path, d):
         # Whole drives and parent folders of Bibi's files are allowed. Only a
         # folder that IS or is INSIDE Bibi's stored data is refused. The data
         # stays protected inside a bigger folder by WorkAgent._protected().
-        data = DATA_DIR.resolve()
-        if base == data or data in base.parents:
-            print("That folder is inside Bibi's stored data, so it can't be used.")
-            return
+        for data in (DATA_DIR.resolve(), GENERAL_DIR.resolve()):
+            if base == data or data in base.parents:
+                print("That folder is inside Bibi's stored data, so it can't be used.")
+                return
         d["work"] = {"folder": str(base), "commands": choice == "c"}
         save_memory(d, path)
         print(f"Saved: {describe_work(d['work'])}.")
@@ -968,61 +1027,92 @@ def admin_skills():
             return
         for i, name in enumerate(names, 1):
             meta = items[name]
-            print(f"  {i}. {name}  [{meta.get('status')}]  {meta.get('description', '')}")
+            print(f"  {i}. {name}  [{meta.get('status')}] [{scope_label(meta)}]  {meta.get('description', '')}")
             print(f"     keywords: {', '.join(meta['keywords'])}")
-        cmd = input("\n[v N] view and test   [a N] approve   [r N] rewrite   "
-                    "[d N] delete   Enter = back: ").strip().lower()
+        print("\nPublic = anyone can use it (weather, news...). Private = only its owner can use it,\n"
+              "and it may read files in the owner's work folder.")
+        cmd = input("\n[v N] view and test   [a N] approve   [s N] change public/private   "
+                    "[r N] rewrite   [d N] delete   Enter = back: ").strip().lower()
         if not cmd:
             return
         action, _, arg = cmd.partition(" ")
         name = (names[int(arg) - 1] if arg.isdigit() and 1 <= int(arg) <= len(names)
                 else None)
         if not name:
-            print("Use: v N, a N, r N or d N (N is the number from the list).")
+            print("Use: v N, a N, s N, r N or d N (N is the number from the list).")
             continue
         meta, code = items[name], skills.code(name)
+        scope = meta.get("scope", "public")
         if action == "v":
             print(f"\n----- {name}.py -----\n{code}\n-----")
-            problems = lint(code)
+            print(f"Scope: {scope_label(meta)}" + (f"  (why: {meta['scope_reason']})" if meta.get("scope_reason") else ""))
+            if scope == "public" and uses_files(code):
+                print("WARNING: this PUBLIC helper touches files. Make it private (s N) or delete it.")
+            problems = lint(code, scope)
             print("Safety check: " + ("passed" if not problems else "FAILED: " + "; ".join(problems)))
             if not problems:
                 example = meta.get("example", "")
                 test_q = input(f"Test question (Enter = '{example}'): ").strip() or example
                 place = input("Place for the test (Enter = none): ").strip()
+                access = {}
+                if scope == "private":
+                    folder = input("Folder the helper may read in this test (Enter = none): ").strip()
+                    access = ({"files": "roots", "roots": [Path(folder).expanduser().resolve()]}
+                              if folder else {"files": "none", "roots": []})
+                    access["blocked"] = [DATA_DIR]
                 if input("Run it now? It will contact the internet. [y/N] "
                          ).strip().lower() == "y":
-                    ok, out = skills.run(name, test_q, place)
+                    ok, out = skills.run(name, test_q, place, **access)
                     print(("Result:\n" if ok else "It failed: ") + out)
         elif action == "a":
-            problems = lint(code)
+            problems = lint(code, scope)
             if problems:
                 print("Can't approve, the safety check failed: " + "; ".join(problems))
-            elif input("Approve? It will run on this computer, and contact the internet, "
-                       "whenever someone asks a matching question. [y/N] "
-                       ).strip().lower() == "y":
+            elif input(
+                    (f"Approve as PRIVATE for {meta.get('owner')}? It runs on this computer, can read files "
+                     "in their work folder and contact the internet, only for them. [y/N] "
+                     if scope == "private" else
+                     "Approve as PUBLIC? It runs on this computer and contacts the internet whenever "
+                     "ANYONE asks a matching question. It can't read files. [y/N] ")
+                    ).strip().lower() == "y":
                 skills.set_status(name, "approved")
                 print("Approved.")
+        elif action == "s":
+            if scope == "public":
+                owner = input("Make it private for which person? (name of the profile): ").strip()
+                known = {m["name"].lower(): m["name"] for _p, m in list_users()}
+                if owner.lower() in known:
+                    skills.set_scope(name, "private", known[owner.lower()])
+                    print(f"Now private: only {known[owner.lower()]} can use it.")
+                else:
+                    print("No profile with that name.")
+            else:
+                problems = lint(code, "public")
+                if problems:
+                    print("Can't make it public, it needs private rules: " + "; ".join(problems))
+                elif input("Make it PUBLIC? Everyone can then trigger it (after you approve it "
+                           "again). [y/N] ").strip().lower() == "y":
+                    skills.set_scope(name, "public")
+                    print("Now public, and pending again: view and approve it.")
         elif action == "r":
             feedback = input("What should be better? (for example the error you saw): "
                              ).strip() or "make it more reliable"
             print("(Bibi is rewriting it...)")
             try:
-                data = generate_skill(meta.get("example", ""), code, feedback)
+                problem = rewrite_helper(name, meta, code, feedback)
             except Exception as e:
                 print(f"(error: {e})")
                 continue
-            problems = lint(data["code"]) if data else ["no usable code"]
-            if problems:
-                print("Bibi could not produce a safe rewrite: " + "; ".join(problems))
+            if problem:
+                print("Bibi could not produce a safe rewrite: " + problem)
             else:
-                skills.save(data, meta.get("example", ""), name=name)
                 print("Rewritten. It is pending again: view, test and approve it.")
         elif action == "d":
             if input(f"Delete '{name}'? [y/N] ").strip().lower() == "y":
                 skills.delete(name)
                 print("Deleted.")
         else:
-            print("Use: v N, a N, r N or d N.")
+            print("Use: v N, a N, s N, r N or d N.")
 
 
 # ---------- admin chat: ask Bibi what she has learned ----------
@@ -1092,7 +1182,7 @@ def admin_general_notes(limit):
     helpers = skills.all()
     if helpers:
         lines.append("\nHELPER FUNCTIONS BIBI WROTE FOR LIVE DATA")
-        lines += [f"- {n} [{m.get('status')}]: {short(m.get('description', ''), 120)}"
+        lines += [f"- {n} [{m.get('status')}, {scope_label(m)}]: {short(m.get('description', ''), 120)}"
                   for n, m in helpers.items()]
     favs = bibi_favorites()
     if favs:
@@ -1190,7 +1280,8 @@ def admin_work(improve_first=False):
     with Bibi's own program files, so she can improve herself)."""
     global _admin_agent
     if _admin_agent is None:
-        _admin_agent = WorkAgent(client, MODEL, EXTRA, trees=[DATA_DIR], admin=True)
+        _admin_agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR], admin=True,
+                                 allow=[TASK_SCRIPTS_DIR], approvals=approvals_for("admin"))
     agent = _admin_agent
     program = Path(__file__).resolve().parent
     print("\nWork mode (admin): Bibi reads and changes files in ONE folder you pick.")
@@ -1225,7 +1316,7 @@ def admin_work(improve_first=False):
 
     def system_for(a):
         return (ADMIN_WORK_SYSTEM + f" Current date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
-                + work_rules(a.root, a.commands))
+                + work_rules(a.root, a.commands, a.unrestricted, TASK_SCRIPTS_DIR))
 
     try:
         if improve_first:
@@ -1265,7 +1356,7 @@ def review_helpers():
         return
     for name, meta in items.items():
         code = skills.code(name)
-        print(f"\n--- {name} [{meta.get('status')}]: {meta.get('description', '')}")
+        print(f"\n--- {name} [{meta.get('status')}, {scope_label(meta)}]: {meta.get('description', '')}")
         try:
             resp = client.chat.completions.create(
                 model=MODEL, temperature=0, **EXTRA,
@@ -1291,15 +1382,13 @@ def review_helpers():
         feedback = wish if ans.lower() in ("y", "yes", "j", "ja") else ans
         print("(Bibi is rewriting it...)")
         try:
-            data = generate_skill(meta.get("example", ""), code, feedback)
+            problem = rewrite_helper(name, meta, code, feedback)
         except Exception as e:
             print(f"(error: {e})")
             continue
-        problems = lint(data["code"]) if data else ["no usable code"]
-        if problems:
-            print("Bibi could not produce a safe rewrite: " + "; ".join(problems))
+        if problem:
+            print("Bibi could not produce a safe rewrite: " + problem)
         else:
-            skills.save(data, meta.get("example", ""), name=name)
             print("Rewritten. It is pending again: review, test and approve it in menu 5.")
 
 
@@ -1466,7 +1555,30 @@ FIX_SCRIPT_TASK = (
 
 def task_script_path(agent, t):
     slug = re.sub(r"[^a-z0-9]+", "_", str(t.get("title", "task")).lower()).strip("_")[:30] or "task"
-    return agent.root / "scripts" / f"task_{slug}_{t['id']}.py"
+    return TASK_SCRIPTS_DIR / f"task_{slug}_{t['id']}.py"
+
+
+def move_task_script(t):
+    """A task script saved the old way (inside a project's 'scripts' folder) moves to the
+    private folder. Returns True if the task changed."""
+    old = t.get("script")
+    if not old:
+        return False
+    src = Path(old)
+    try:
+        if not src.is_file() or TASK_SCRIPTS_DIR.resolve() in src.resolve().parents:
+            return False
+        TASK_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        dest = TASK_SCRIPTS_DIR / src.name
+        if dest.exists():
+            dest = dest.with_name(f"{src.stem}_{uuid.uuid4().hex[:4]}{src.suffix}")
+        shutil.move(str(src), str(dest))
+    except OSError as e:
+        print(f"(could not move the script of '{t.get('title')}' to the private folder: {e})")
+        return False
+    t["script"] = str(dest)
+    print(f"(moved the script of '{t.get('title')}' to the private folder {dest})")
+    return True
 
 
 def run_one_task(tasks, t):
@@ -1474,16 +1586,19 @@ def run_one_task(tasks, t):
     then turns it into a script. After that the script just runs, no model
     needed (and only if it fails does Bibi look at the error). Every change
     and every command still needs the admin's OK."""
-    agent = WorkAgent(client, MODEL, EXTRA, trees=[DATA_DIR], admin=True)
+    agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR], admin=True,
+                      allow=[TASK_SCRIPTS_DIR], approvals=approvals_for("admin"))
     problem = agent.sync(t.get("folder", ""), t.get("commands"))
     if problem:
         print(f"Can't start this task: {problem}")
         return
     t.setdefault("id", uuid.uuid4().hex[:6])
+    if move_task_script(t):
+        save_tasks(tasks)
 
     def system():
         return (ADMIN_WORK_SYSTEM + f" Current date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
-                + work_rules(agent.root, agent.commands, agent.unrestricted))
+                + work_rules(agent.root, agent.commands, agent.unrestricted, TASK_SCRIPTS_DIR))
     print(f"\n=== Task: {t['title']} ===")
     print(f"Folder: {agent.root}   Commands: {'allowed (each needs your OK)' if agent.commands else 'off'}")
     print("Each change is shown first and only happens after you type y.\n")
@@ -1549,6 +1664,8 @@ def run_tasks():
         tasks = load_tasks()
         if tasks is None:
             return
+        if any([move_task_script(t) for t in tasks]):  # old scripts go to the private folder
+            save_tasks(tasks)
         print("\nYour tasks:")
         show_tasks(tasks)
         pending = [t for t in tasks if t.get("status", "pending") == "pending"]
@@ -1787,7 +1904,7 @@ def queue_question(pending, question):
 def file_answers(pending):
     """Answer queued questions in Bibi's general style (the admin's default
     personality and style, but no personal memory, so it is safe to share)
-    and file them in the BiBi folder."""
+    and file them in the general answers folder (GENERAL_DIR)."""
     if not pending:
         return
     print("(Bibi is filing answers to general questions...)")
@@ -1839,32 +1956,65 @@ def needs_live_data(text):
     return answer.strip().upper().startswith("YES")
 
 
+def skill_access(mem):
+    """What a PRIVATE helper of this person may read: their own work folder (or
+    anywhere with the 'admin' right), never Bibi's own data folder."""
+    folder = str((mem.get("work") or {}).get("folder", "")).strip()
+    blocked = [DATA_DIR]
+    if not folder:
+        return {"files": "none", "roots": [], "blocked": blocked}
+    if folder.lower() == "admin":
+        return {"files": "any", "roots": [], "blocked": blocked}
+    return {"files": "roots", "roots": [Path(folder).expanduser().resolve()], "blocked": blocked}
+
+
+def scope_label(meta):
+    return f"private: {meta.get('owner')}" if meta.get("scope", "public") == "private" else "public"
+
+
+def rewrite_helper(name, meta, code, feedback):
+    """Let Bibi rewrite a helper. It keeps its scope and owner, goes through the
+    safety check for that scope, and is pending again. Returns a problem text or None."""
+    scope = meta.get("scope", "public")
+    data = generate_skill(meta.get("example", ""), code, feedback, scope)
+    problems = lint(data["code"], scope) if data else ["no usable code"]
+    if problems:
+        return "; ".join(problems)
+    skills.save(data, meta.get("example", ""), name=name, scope=scope,
+                owner=meta.get("owner", ""), reasons=[meta.get("scope_reason", "")])
+    return None
+
+
 def live_note(text, mem, pending_skills):
     """What the model is told for this message: fresh data from an approved
     helper, or an instruction not to guess (and a helper gets written later)."""
     toks = tokens(text)
-    name = skills.find(toks)
+    user = mem["name"]
+    name = skills.find(toks, user=user)  # public helpers + this person's own private ones
     if name:
         print("\n(Bibi is looking that up...)")
-        ok, out = skills.run(name, text, mem.get("place", ""))
+        ok, out = skills.run(name, text, mem.get("place", ""), user=user, **skill_access(mem))
         if ok:
             return (f"[Live data from helper '{name}', fetched just now. Answer using "
                     f"it, in your own style: {out}]")
         return (f"[The live-data helper '{name}' failed ({out}). Say you could not "
                 "look it up right now." + NO_GUESS + "]")
-    if skills.find(toks, status="pending"):
+    if skills.find(toks, status="pending", user=user):
         return ("[No live data yet: a helper for this is waiting for the admin's "
                 "approval. Say you can't look this up yet." + NO_GUESS + "]")
     topic = tuple(sorted(set(toks) & LIVE_WORDS))
-    if topic not in [t for t, _q in pending_skills]:
-        pending_skills.append((topic, text))
+    if (topic, user) not in [(t, o) for t, _q, o in pending_skills]:
+        pending_skills.append((topic, text, user))
     return ("[No live data available. Say you can't look this up right now, but "
             "that you will ask for a helper so it can work next time." + NO_GUESS + "]")
 
 
-def generate_skill(question, previous_code=None, feedback=None):
-    """Ask the model to write (or rewrite) a helper. Returns a dict or None."""
+def generate_skill(question, previous_code=None, feedback=None, scope=None):
+    """Ask the model to write (or rewrite) a helper. Returns a dict or None.
+    scope: when rewriting, the helper keeps its scope (public or private)."""
     user = f"Write a helper that can answer questions like this one: {question}"
+    if scope:
+        user += f"\n\nThis helper is {scope.upper()}: write it as a {scope} helper (SCOPE: {scope})."
     if previous_code:
         user += ("\n\nHere is the previous version:\n```python\n" + previous_code +
                  f"\n```\nFix this problem: {feedback}")
@@ -1878,9 +2028,10 @@ def generate_skill(question, previous_code=None, feedback=None):
 def write_skills(pending_skills):
     """Write the helpers asked for in this session. They are saved as pending:
     the admin must approve each one before Bibi can use it."""
-    for topic, question in pending_skills[:MAX_SKILLS_PER_SAVE]:
+    for topic, question, owner in pending_skills[:MAX_SKILLS_PER_SAVE]:
         print(f"(Bibi is writing a helper for: {question[:60]})")
         data, code, problems = None, None, []
+        scope, reasons = "private", []
         for _attempt in range(2):  # one retry if the code breaks the safety rules
             try:
                 data = generate_skill(question, code if problems else None,
@@ -1889,13 +2040,16 @@ def write_skills(pending_skills):
                 data = None
             if not data:
                 break
-            problems = lint(data["code"])
+            # Bibi proposes a scope; the program decides (anything personal = private).
+            scope, reasons = classify(question, data["code"], data.get("scope", "private"))
+            problems = lint(data["code"], scope)
             if not problems:
                 break
             code = data["code"]
         if data and not problems:
-            name = skills.save(data, question)
-            print(f"Helper '{name}' saved. The admin has to approve it "
+            name = skills.save(data, question, scope=scope, owner=owner, reasons=reasons)
+            who = "PRIVATE: only you can use it" if scope == "private" else "PUBLIC: everyone can use it"
+            print(f"Helper '{name}' saved ({who}). The admin has to approve it "
                   "(python bibi.py admin) before Bibi can use it.")
         else:
             print("(Bibi could not write a safe helper this time.)")
@@ -1936,6 +2090,23 @@ def handle_command(text, mem, path):
             print(f"Forgot: {removed['text']}")
         else:
             print("Use /forget N (see /memory) or /forget all")
+    elif cmd == "/commands":
+        ap = approvals_for(mem["name"])
+        word, _, num = arg.partition(" ")
+        if word == "clear":
+            ap.clear()
+            print("Forgot all approved commands. Bibi will ask again.")
+        elif word == "forget" and num.strip().isdigit():
+            gone = ap.forget(int(num))
+            print(f"Forgot: {gone[1]}" if gone else "No command with that number.")
+        else:
+            items = ap.items()
+            if not items:
+                print("No approved commands yet. A command you approve is remembered for that folder.")
+            for i, (folder, command) in enumerate(items, 1):
+                print(f"  {i}. {command}   (in {folder})")
+            if items:
+                print("Use /commands forget N or /commands clear.")
     elif cmd == "/pin":
         change_pin(mem, path)
     elif cmd == "/share":
@@ -2028,7 +2199,7 @@ def handle_command(text, mem, path):
         else:
             print(f"Bibi has no favorites yet (needs {MIN_VOTES} people per topic).")
     else:
-        print("Commands: /memory /remember TEXT /forget N /save /pin /share /bibi /qa /work /place /setup /personality /adapt /quick /style /switch /exit")
+        print("Commands: /memory /remember TEXT /forget N /save /pin /share /bibi /qa /work /agenda /place /setup /personality /adapt /quick /style /commands /switch /exit\n(Web page: while Bibi answers you can type to add to it, /stop to stop her, /continue to let her carry on.)")
 
 
 # ---------- chat session ----------
@@ -2042,7 +2213,7 @@ def read_work_rights(path, default=None):
     return work if isinstance(work, dict) and work.get("folder") else None
 
 
-def run_work_mode(agent, mem, path):
+def run_work_mode(agent, mem, path, agenda=None):
     """Work mode inside the chat: the coding agent, for people with work rights."""
     rights = mem["work"]
     problem = agent.sync(rights["folder"], rights.get("commands"))
@@ -2052,7 +2223,7 @@ def run_work_mode(agent, mem, path):
     what = ("read and change files and run commands" if agent.commands
             else "read and change files")
     print(f"\nWork mode in {agent.root}. Bibi can {what} here and asks you before every change.")
-    print("Commands: /cd FOLDER, /folder, /help, /back (return to the normal chat)")
+    print("Commands: /cd FOLDER, /folder, /agenda, /help, /back (return to the normal chat)")
     try:
         while True:
             task = input(f"\nwork:{agent.root.name or agent.root}> ").strip()
@@ -2073,6 +2244,10 @@ def run_work_mode(agent, mem, path):
             if cmd == "/back":
                 print("Back to the normal chat.")
                 return
+            if cmd == "/agenda" and agenda:
+                run_agenda(*agenda)  # (agenda agent, system prompt function)
+                print("\n(Back in work mode.)")
+                continue
             if cmd == "/cd":
                 print(agent.change_folder(task[3:]))
                 continue
@@ -2082,6 +2257,7 @@ def run_work_mode(agent, mem, path):
             if cmd == "/help":
                 print("  /cd FOLDER   switch folder inside your work folder (/cd .. up, /cd - back)\n"
                       "  /folder      show the current folder\n"
+                      "  /agenda      open your agenda, then come back here\n"
                       "  /back        return to the normal chat")
                 continue
             agent.turn(task, build_system(mem) + "\n\n" + work_rules(agent.root, agent.commands, agent.unrestricted))
@@ -2089,29 +2265,185 @@ def run_work_mode(agent, mem, path):
         print("\nBack to the normal chat.")
 
 
-def stream_reply(messages):
-    reply = ""
-    stream = client.chat.completions.create(
-        model=MODEL, messages=messages, stream=True, **EXTRA)
-    for chunk in stream:
-        if not chunk.choices:
+_CODE_STRONG = re.compile(
+    r"```|#include|\bdef \w+\(|\bimport \w+|\bfunction\s*\w*\(|=>"
+    r"|\b(python|javascript|typescript|powershell|html|css|sql|regex|traceback|stack ?trace"
+    r"|c\+\+|c#|bash|batch file|bat file|\.bat)\b"
+    r"|\.(py|js|ts|bat|ps1|sh|html|css|cpp|cs|java)\b", re.I)
+_CODE_REQUEST = re.compile(
+    r"\b(write|make|create|build|fix|debug|refactor|implement|generate|code|program|"
+    r"schrijf|maak|bouw|repareer|programmeer)\b.{0,40}"
+    r"\b(script|code|program|programma|function|functie|class|snippet|query|macro|module|"
+    r"algorithm|algoritme|website|webpage|plugin)\b", re.I)
+
+
+def pick_model(text, last_reply=""):
+    """The coding model for programming questions, the normal model for everything else.
+    A short follow-up right after a code answer ('make it faster') stays with the coding model."""
+    if not CODE_MODEL or CODE_MODEL == MODEL:
+        return MODEL
+    if _CODE_STRONG.search(text) or _CODE_REQUEST.search(text):
+        return CODE_MODEL
+    if "```" in last_reply and len(text.split()) <= 15:
+        return CODE_MODEL
+    return MODEL
+
+
+# ---- typing while Bibi is answering (web page only) ----
+# The web page can send a line at any moment. One thread reads everything that is typed, so
+# a line can arrive while Bibi is still thinking or answering. Then:
+#   /stop (or /pause)  Bibi stops where she is; the half answer stays in the conversation.
+#   any other text     Bibi stops where she is and takes the text as the next message, so
+#                      it works as extra information or a follow-up on what she was saying.
+#   /continue          later: Bibi carries on from where she stopped.
+BUSY_ON, BUSY_OFF = "\x11", "\x12"   # control characters the web page uses to see "answering"
+STOP_WORDS = ("/stop", "/pause")
+INPUT_BOX = None
+_answering = False
+_interrupted = False
+
+
+class InputBox:
+    """Reads stdin in a thread. Each line is (text, typed_while_answering)."""
+
+    def __init__(self, stream):
+        self.lines = collections.deque()
+        self.cv = threading.Condition()
+        self.closed = False
+        threading.Thread(target=self._read, args=(stream,), daemon=True).start()
+
+    def _read(self, stream):
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                with self.cv:
+                    self.lines.append((line.rstrip("\r\n"), _answering))
+                    self.cv.notify_all()
+        except (OSError, ValueError):
+            pass
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
+
+    def get(self):
+        with self.cv:
+            while not self.lines:
+                if self.closed:
+                    raise EOFError
+                self.cv.wait()
+            return self.lines.popleft()
+
+    def take_nowait(self):
+        with self.cv:
+            return self.lines.popleft() if self.lines else None
+
+    def push_front(self, item):
+        with self.cv:
+            self.lines.appendleft(item)
+            self.cv.notify_all()
+
+
+def _box_input(prompt=""):
+    print(prompt, end="", flush=True)
+    text, typed_while_answering = INPUT_BOX.get()
+    if typed_while_answering:
+        print(text)  # the web page does not echo what was typed while Bibi was answering
+    return text
+
+
+def install_web_input():
+    global INPUT_BOX
+    INPUT_BOX = InputBox(sys.stdin)
+    builtins.input = _box_input
+
+
+def _pieces(stream):
+    """The text pieces of an answer. In web mode this also stops early when the person types."""
+    global _interrupted
+    if INPUT_BOX is None:
+        for chunk in stream:
+            if chunk.choices:
+                yield chunk.choices[0].delta.content or ""
+        return
+    chunks = queue.Queue()
+
+    def pump():
+        try:
+            for chunk in stream:
+                chunks.put(chunk)
+            chunks.put(None)
+        except Exception as e:
+            chunks.put(e)
+    threading.Thread(target=pump, daemon=True).start()
+    while True:
+        item = INPUT_BOX.take_nowait()
+        if item is not None:
+            text = item[0].strip()
+            if not text:
+                continue  # an empty line is not an interruption
+            if text.lower() not in STOP_WORDS:
+                INPUT_BOX.push_front((item[0], True))  # becomes the next message
+            _interrupted = True
+            try:
+                stream.close()
+            except Exception:
+                pass
+            return
+        try:
+            chunk = chunks.get(timeout=0.15)
+        except queue.Empty:
             continue
-        piece = chunk.choices[0].delta.content or ""
-        reply += piece
-        print(piece, end="", flush=True)
+        if chunk is None:
+            return
+        if isinstance(chunk, Exception):
+            raise chunk
+        if chunk.choices:
+            yield chunk.choices[0].delta.content or ""
+
+
+def stream_reply(messages, model=None):
+    global _answering, _interrupted
+    model = model or MODEL
+    ensure_loaded(model)  # coding model: load it with our context length + GPU offload (once)
+    _interrupted = False
+    reply = ""
+    if INPUT_BOX is not None:
+        _answering = True
+        print(BUSY_ON, end="", flush=True)
+    try:
+        stream = client.chat.completions.create(
+            model=model, messages=messages, stream=True, **EXTRA)
+        for piece in _pieces(stream):
+            reply += piece
+            print(piece, end="", flush=True)
+    except Exception as e:
+        if model == MODEL or reply:  # nothing to fall back to, or the answer was already half printed
+            raise
+        print(f"\n(Could not use {model}: {e}. Answering with {MODEL} instead.)\nBibi: ",
+              end="", flush=True)
+        return stream_reply(messages, MODEL)
+    finally:
+        if INPUT_BOX is not None:
+            _answering = False
+            print(BUSY_OFF, end="", flush=True)
     print()
     return reply
 
 
-def run_session(path, mem):
+def run_session(path, mem, start_agenda=False):
     """Chat as one person. Returns 'switch' or 'quit'."""
     clear()
     messages = [{"role": "system", "content": build_system(mem)}]
     learned_upto = 1  # messages before this index were already learned from
     pending = []      # general questions whose answers still have to be filed
     pending_skills = []  # live-data questions that still need a helper written
-    work_agent = WorkAgent(client, MODEL, EXTRA, trees=[DATA_DIR],
-                           flats=[Path(__file__).parent])  # for /work
+    agenda_declined = False  # said no to "open your agenda?": don't ask again this session
+    work_agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR],
+                           flats=[Path(__file__).parent],
+                           approvals=approvals_for(mem["name"]))  # for /work
+    agenda_agent = AgendaAgent(client, AGENDA_MODEL, EXTRA, DATA_DIR / "agenda", mem["name"])  # for /agenda
     print(f"Hi {mem['name']}! ({len(mem['facts'])} things remembered. "
           "Type /memory to see them, /switch to change user, /exit to quit.)")
 
@@ -2127,12 +2459,17 @@ def run_session(path, mem):
             print(f"(error: {e})")
             messages.pop()
 
+    if start_agenda:  # 'ai agenda': straight into agenda mode
+        run_agenda(agenda_agent, lambda: build_system(mem))
+        print("\n(Normal chat. Type /agenda to go back to agenda mode.)")
+
     # Someone with the "admin" (no folder limit) right goes straight into work
     # mode after logging in. /back returns to the normal chat, /work comes back.
     rights = read_work_rights(path, mem.get("work"))
-    if rights and str(rights.get("folder", "")).lower() == "admin":
+    if (rights and str(rights.get("folder", "")).lower() == "admin"
+            and not start_agenda):  # the Agenda tab / 'ai agenda' goes to the normal chat afterwards
         mem["work"] = rights
-        run_work_mode(work_agent, mem, path)
+        run_work_mode(work_agent, mem, path, (agenda_agent, lambda: build_system(mem)))
         print("\n(Normal chat. Type /work to go back to work mode.)")
 
     result = "quit"
@@ -2142,6 +2479,8 @@ def run_session(path, mem):
             if not text:
                 continue
             mem["work"] = read_work_rights(path, mem.get("work"))  # the admin may have changed it
+            if text.lower() == "/continue":
+                text = "Please continue exactly where you stopped."
             if text == "/exit":
                 break
             if text == "/switch":
@@ -2149,9 +2488,12 @@ def run_session(path, mem):
                 break
             if text == "/work":
                 if mem.get("work"):
-                    run_work_mode(work_agent, mem, path)
+                    run_work_mode(work_agent, mem, path, (agenda_agent, lambda: build_system(mem)))
                 else:
                     print("Work mode isn't enabled for you. Ask the admin to give you access.")
+                continue
+            if text == "/agenda":
+                run_agenda(agenda_agent, lambda: build_system(mem))
                 continue
             if text == "/save":
                 learn(mem, path, messages[learned_upto:])
@@ -2164,6 +2506,18 @@ def run_session(path, mem):
                 handle_command(text, mem, path)
                 messages[0]["content"] = build_system(mem)  # apply changes right away
                 continue
+
+            # Asking about your own agenda, or to add an event: offer agenda mode.
+            if (not agenda_declined and agenda_agent.cal.configured()
+                    and wants_agenda(text, client, MODEL, EXTRA)):
+                ans = input("\nBibi: That sounds like your agenda. Open agenda mode for this? "
+                            "[Y/n]: ").strip().lower()
+                if ans in ("", "y", "yes", "j", "ja"):
+                    if run_agenda(agenda_agent, lambda: build_system(mem), first=text):
+                        print("\n(Normal chat again. Type /agenda to go back to agenda mode.)")
+                        continue
+                else:
+                    agenda_declined = True  # answer normally; /agenda still works
 
             general = is_cacheable(text)
             known = (qa.lookup(text)
@@ -2181,15 +2535,20 @@ def run_session(path, mem):
             # conversation keeps just what the person typed.
             call = messages if not note else messages[:-1] + [
                 {"role": "user", "content": f"{text}\n\n{note}"}]
+            model = pick_model(text, messages[-2]["content"] if len(messages) > 1 and messages[-2]["role"] == "assistant" else "")
+            if model != MODEL:
+                print(f"\n(using {model} for this)", end="")
             print("\nBibi: ", end="", flush=True)
             try:
-                reply = stream_reply(call)
+                reply = stream_reply(call, model)
             except Exception as e:
                 print(f"\n(error: {e})")
                 messages.pop()
                 continue
-            messages.append({"role": "assistant", "content": reply})
-            if general:
+            # stopped before she said anything: keep a placeholder, so the roles still alternate
+            messages.append({"role": "assistant",
+                             "content": reply if reply.strip() else "(stopped before answering)"})
+            if general and not _interrupted:
                 queue_question(pending, text)
     except (KeyboardInterrupt, EOFError):
         print()
@@ -2218,12 +2577,19 @@ def migrate_old_data():
     if old_traits.is_file() and not TRAITS_FILE.exists():
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old_traits), str(TRAITS_FILE))
+    # general answers used to be in Private_Info_BiBi\BiBi (never reached git)
+    moved = migrate_folder(OLD_QA_DIR, qa.folder)
+    if moved:
+        print(f"(moved {moved} general answer files to {qa.folder})")
 
 
 def main():
+    if os.getenv("BIBI_WEB"):
+        install_web_input()  # web page: read typing in a thread, so it works while Bibi answers
     migrate_old_data()
     # "admin" starts admin mode; "learn" still works as an older name for it
     admin_mode = any(a.lower() in ("admin", "learn") for a in sys.argv[1:])
+    agenda_first = any(a.lower() == "agenda" for a in sys.argv[1:])  # ai agenda
     try:
         if any(a.lower() == "tasks" for a in sys.argv[1:]):  # ai bibi tasks
             run_tasks()
@@ -2237,7 +2603,8 @@ def main():
             if picked is None:
                 break
             path, mem = picked
-            if run_session(path, mem) == "quit" or os.getenv("BIBI_WEB_USER"):
+            first, agenda_first = agenda_first, False
+            if run_session(path, mem, first) == "quit" or os.getenv("BIBI_WEB_USER"):
                 print("Bye! Bibi will remember this.")  # on the web, /switch and /exit end the session
                 break
     except (KeyboardInterrupt, EOFError):
