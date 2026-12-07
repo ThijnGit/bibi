@@ -2,24 +2,25 @@
 r"""
 Work mode for Bibi: the coding-agent tools of 'ai work', inside a Bibi chat.
 
-Only people the admin gave work rights can use it (python bibi.py admin,
-Profiles, "w N"). The admin picks, per person:
+It works when you gave yourself work rights (python bibi.py admin, menu 4):
 
-  * ONE folder the person may work in. Bibi can only list, read and change
-    files inside it (and its subfolders), and /cd cannot leave it.
+  * ONE folder Bibi may work in (or "admin" = anywhere on this PC). She can list,
+    read and change files inside it, and /cd cannot leave it.
   * whether Bibi may also run shell commands. A shell command is NOT limited
-    to the folder, so that level is for people the admin fully trusts.
+    to the folder, so choose that level knowingly.
 
-Every file change and every command is shown first and only happens after the
-person types y. For normal people Bibi's own data and program files are always
-off limits.
+Every file change and every command is shown first and only happens after you
+type y. Bibi's own data and program files are off limits, except in the admin
+variant (WorkAgent(admin=True), python bibi.py admin): any folder, including the
+one with Bibi's own program files, so she can improve herself. Her stored data
+(profile, PIN, answers) stays off limits to the file tools. Before an existing
+file is changed in that variant, a copy of the old file is saved in a _backups
+folder inside the work folder.
 
-The ADMIN gets a variant (WorkAgent(admin=True), python bibi.py admin): any
-folder may be used, including the one holding Bibi's own program files, so she
-can improve herself. Her stored data (profiles, PINs, answers) stays off limits
-to the file tools, because that is managed from the admin menus. Before the
-admin approves a change to an existing file, a copy of the old file is saved in
-a _backups folder inside the work folder.
+SAFE MODE: when it is on (/safe on), writing files, replacing text and running
+commands are refused in the code itself (not just in the prompt), and the tools
+are not even offered to the model. Reading and listing still work. Only you can
+switch it off again, with /safe off and your PIN (see bibi.py).
 """
 import difflib
 import json
@@ -29,10 +30,16 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from bibi_llm import ensure_loaded
 
 SKIP = {".git", "node_modules", "vendor", "__pycache__", ".venv", "_backups"}
 ANYWHERE = "admin"  # typed as the work folder: no folder limit at all
+SAFE_REFUSAL = ("Safe mode is ON, so nothing on this computer can be changed or run right now "
+                "(reading files is still fine). Tell the person that they can switch safe mode off "
+                "with /safe off, which needs their PIN. Do not try again before that.")
+SAFE_NOTE = ("\n\nSAFE MODE IS ON: you can only read and list files. You cannot write or change "
+             "files and you cannot run commands, and you must not try. If the task needs a "
+             "change, say what you would do and that the person must switch safe mode off "
+             "first with /safe off (it needs their PIN).")
 MAX_ROUNDS = 15  # safety limit on tool-call rounds per go (the person can continue)
 LIMIT_NOTE = (
     "[System note: you have almost used up your tool rounds for this go. Do NOT call "
@@ -119,8 +126,8 @@ def _spec(name, desc, props, required):
 
 
 class CommandApprovals:
-    """Commands one person already approved, remembered per folder, so the same command in the
-    same folder is not asked again. One private file per person, in Bibi's stored data (the
+    """Commands you already approved, remembered per folder, so the same command in the
+    same folder is not asked again. One private file in Bibi's stored data (the
     file tools can't reach it, so Bibi can't approve things for herself)."""
     MAX = 200
 
@@ -164,8 +171,10 @@ class CommandApprovals:
 
 
 class WorkAgent:
-    def __init__(self, client, model, extra, trees=(), flats=(), admin=False, allow=(), approvals=None):
+    def __init__(self, client, model, extra, trees=(), flats=(), admin=False, allow=(), approvals=None,
+                 locked=None):
         self.client, self.model, self.extra = client, model, extra
+        self.locked = locked  # callable: True while safe mode is on (re-checked on every change/command)
         self.approvals = approvals  # CommandApprovals of the person working, or None
         # folders inside Bibi's stored data that the agent may still use (private task scripts)
         self.allow = [Path(a).resolve() for a in allow]
@@ -176,8 +185,16 @@ class WorkAgent:
         self.commands = False
         self.unrestricted = False
         self.command_log = []  # commands the person approved and that ran, in order
+        self.ok_log = []       # the ones that finished with exit code 0 (used to build task scripts)
         self.messages = []        # the work conversation, kept apart from the normal chat
         self.folder_note = ""     # tells the model about a folder switch, once
+
+    def is_locked(self):
+        """Safe mode. If the check itself fails we stay locked: never guess towards 'allowed'."""
+        try:
+            return bool(self.locked and self.locked())
+        except Exception:
+            return True
 
     # ----- rights -----
     def sync(self, folder, commands):
@@ -315,6 +332,8 @@ class WorkAgent:
         return text + note + "]"
 
     def write_file(self, path, content):
+        if self.is_locked():
+            return SAFE_REFUSAL
         p = self.safe(path)
         old = p.read_text(encoding="utf-8") if p.exists() else ""
         diff = "".join(difflib.unified_diff(
@@ -340,6 +359,8 @@ class WorkAgent:
         return f"Wrote {path}"
 
     def replace_in_file(self, path, old, new):
+        if self.is_locked():
+            return SAFE_REFUSAL
         p = self.safe(path)
         text = p.read_text(encoding="utf-8")
         if text.count(old) != 1:
@@ -347,6 +368,8 @@ class WorkAgent:
         return self.write_file(path, text.replace(old, new))
 
     def run_command(self, command):
+        if self.is_locked():
+            return SAFE_REFUSAL
         if not self.commands:
             return "Not allowed: this person has no permission to run commands."
         print(f"\n--- run_command: {command}")
@@ -369,13 +392,16 @@ class WorkAgent:
             return ("Error: the command took longer than 300 seconds and was stopped. "
                     "It may be waiting for input; use a non-interactive command or script.")
         out = (r.stdout + r.stderr)[-8000:] or "(no output)"
+        if r.returncode == 0:
+            self.ok_log.append(command)
         return out if r.returncode == 0 else f"[exit code {r.returncode}]\n{out}"
 
     def _funcs(self):
-        funcs = {"list_files": self.list_files, "read_file": self.read_file,
-                 "write_file": self.write_file, "replace_in_file": self.replace_in_file}
-        if self.commands:
-            funcs["run_command"] = self.run_command
+        funcs = {"list_files": self.list_files, "read_file": self.read_file}
+        if not self.is_locked():
+            funcs.update({"write_file": self.write_file, "replace_in_file": self.replace_in_file})
+            if self.commands:
+                funcs["run_command"] = self.run_command
         return funcs
 
     def _tools(self):
@@ -385,6 +411,10 @@ class WorkAgent:
                   {"path": "File path",
                    "start_line": "Optional first line number to read",
                    "end_line": "Optional last line number to read"}, ["path"]),
+        ]
+        if self.is_locked():
+            return tools   # safe mode: reading only
+        tools += [
             _spec("write_file", "Create or overwrite a file with full content.",
                   {"path": "File path", "content": "Full new content"}, ["path", "content"]),
             _spec("replace_in_file",
@@ -401,6 +431,8 @@ class WorkAgent:
     # ----- one task -----
     def turn(self, task, system):
         """Do one task. `system` is Bibi's system prompt plus the work rules."""
+        if self.is_locked():
+            system += SAFE_NOTE
         if not self.messages:
             self.messages = [{"role": "system", "content": system}]
         else:
@@ -444,7 +476,6 @@ class WorkAgent:
                 # Nearly out of rounds: no more tools, write a summary instead.
                 self.messages.append({"role": "user", "content": LIMIT_NOTE})
             kwargs = {} if last else {"tools": tools}
-            ensure_loaded(self.model)  # coding model: loaded with our settings the first time
             resp = self.client.chat.completions.create(
                 model=self.model, messages=self.messages, **kwargs, **self.extra)
             msg = resp.choices[0].message

@@ -5,17 +5,19 @@ r"""Use Bibi from your phone: a small web page that runs on this PC.
     python bibi_web.py --allow-admin   also allow the Tasks tab and the 'ai bibi admin' menu from the phone
 
 It starts the real Bibi (bibi.py) in the background and shows her text in your
-phone's browser, with a box to type in. So PIN login, memory, work mode, the
-y/n approvals and 'ai bibi tasks' all work exactly as on the PC.
+phone's browser, with a box to type in. So memory, work mode, the
+y/n approvals, safe mode and 'ai bibi tasks' all work exactly as on the PC.
 
 Safety:
   * it listens only on your Tailscale address (100.x.x.x), never on the open internet;
   * only Tailscale addresses (and this PC itself) are let in;
   * you must open the link that has the secret key. The key is in
     Private_Info_BiBi\web_key.txt (delete that file to make a new one);
-  * then every person logs in with their name and PIN, exactly like 'ai bibi'.
-    Each login gets its own Bibi, so people never see each other's chat;
-  * 5 wrong PINs in a row lock that name for 60 seconds.
+  * then you log in with your PIN (set it first on the PC: ai bibi admin, menu 6). Without
+    a PIN the page stays closed, because it can control this PC;
+  * 5 wrong PINs in a row lock the login for 60 seconds.
+  * Safe mode (/safe on) works here too: nothing on the PC can be changed until you type
+    /safe off and your PIN.
 Needs only Python and Tailscale on the PC and the phone. No extra packages.
 """
 import argparse
@@ -42,22 +44,26 @@ DATA = Path(os.getenv("BIBI_DATA") or r"C:\Tools\Private_Info_BiBi")
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MAX_BUFFER = 2_000_000
-USERS = DATA / "users"
+PROFILE = DATA / "profile.json"
+SECURITY = DATA / "security.json"
 IDLE_SECONDS = 12 * 3600       # a login that is not used for this long is closed
 MAX_FAILS, LOCK_SECONDS = 5, 60
-
-
-def slugify(name):             # same rule as bibi.py
-    s = "".join(c.lower() if c.isalnum() else "_" for c in name.strip())
-    return "_".join(p for p in s.split("_") if p)[:40]
 
 
 def hash_pin(pin, salt_hex):   # same rule as bibi.py
     return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt_hex), 100_000).hex()
 
 
-def profile_file(name):
-    return USERS / f"user_{slugify(name)}.json"
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+
+
+def my_name():
+    prof = read_json(PROFILE)
+    return str((prof or {}).get("name") or "you") if isinstance(prof, dict) else "you"
 
 
 BUSY_ON, BUSY_OFF = "\x11", "\x12"   # bibi.py prints these when it starts / stops answering
@@ -66,9 +72,8 @@ BUSY_ON, BUSY_OFF = "\x11", "\x12"   # bibi.py prints these when it starts / sto
 class Session:
     """One running Bibi process and everything it printed so far."""
 
-    def __init__(self, args, script, user=None):
-        extra = {"BIBI_WEB_USER": user} if user else {}
-        env = dict(os.environ, **extra, BIBI_WEB="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
+    def __init__(self, args, script):
+        env = dict(os.environ, BIBI_WEB="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                    LLM_URL=os.getenv("LLM_URL", "http://localhost:1234/v1"),
                    LLM_MODEL=os.getenv("LLM_MODEL", "google/gemma-4-e4b"))
         self.proc = subprocess.Popen([sys.executable, "-u", str(script), *args], cwd=HERE, env=env,
@@ -127,10 +132,10 @@ class Session:
 
 
 class Login:
-    """One person who is logged in, with their own Bibi process."""
+    """You, logged in, with your own Bibi process."""
 
-    def __init__(self, name, setup):
-        self.name, self.setup = name, setup      # setup: must still choose a PIN
+    def __init__(self, name):
+        self.name = name
         self.session, self.mode = None, None
         self.last = time.time()
 
@@ -139,7 +144,7 @@ class App:
     def __init__(self, key, allow_admin, script):
         self.key, self.allow_admin, self.script = key, allow_admin, script
         self.logins = {}       # token -> Login
-        self.fails = {}        # (ip, slug) -> [count, locked_until]
+        self.fails = {}        # ip -> [count, locked_until]
         self.lock = threading.Lock()
 
     # ----- logins -----
@@ -163,102 +168,66 @@ class App:
         with self.lock:
             self._drop(token)
 
-    def login(self, ip, name, pin):
-        """Returns (ok, message, token, setup). Same checks as 'ai bibi'."""
-        slug = slugify(name)
-        bad = (False, "Wrong name or PIN.", None, False)
-        if not slug:
-            return bad
-        k = (ip, slug)
+    def login(self, ip, pin):
+        """Returns (ok, message, token). Same PIN as on the PC (security.json)."""
+        bad = (False, "Wrong PIN.", None)
         with self.lock:
-            until = self.fails.get(k, [0, 0])[1]
+            until = self.fails.get(ip, [0, 0])[1]
             if until > time.time():
                 wait = int(until - time.time()) + 1
-                return (False, f"Too many tries. Wait {wait} seconds.", None, False)
-        mem = None
+                return (False, f"Too many tries. Wait {wait} seconds.", None)
+        sec = read_json(SECURITY)
+        rec = sec.get("pin") if isinstance(sec, dict) else None
+        if not (isinstance(rec, dict) and "salt" in rec and "hash" in rec):
+            return (False, "No PIN is set yet. On the PC run 'ai bibi admin' and choose a PIN "
+                           "(menu 6), then try again.", None)
         try:
-            mem = json.loads(profile_file(name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        ok = False
-        if isinstance(mem, dict):
-            rec = mem.get("pin")
-            if rec:
-                try:
-                    ok = hmac.compare_digest(hash_pin(pin, rec["salt"]), rec["hash"])
-                except (KeyError, ValueError, TypeError):
-                    ok = False
-            else:        # no PIN yet (new profile, or reset by the admin): same as on the PC
-                ok = True
+            ok = hmac.compare_digest(hash_pin(pin, rec["salt"]), rec["hash"])
+        except (ValueError, TypeError):
+            ok = False
         if not ok:
             time.sleep(1)
             with self.lock:
-                count = self.fails.get(k, [0, 0])[0] + 1
-                self.fails[k] = [0, time.time() + LOCK_SECONDS] if count >= MAX_FAILS else [count, 0]
+                count = self.fails.get(ip, [0, 0])[0] + 1
+                self.fails[ip] = [0, time.time() + LOCK_SECONDS] if count >= MAX_FAILS else [count, 0]
             return bad
         with self.lock:
-            self.fails.pop(k, None)
-            # one Bibi per person: two processes must never write the same profile
-            for t, lg in list(self.logins.items()):
-                if slugify(lg.name) == slug:
-                    self._drop(t)
+            self.fails.pop(ip, None)
+            # one Bibi at a time: two processes must never write the same profile
+            for t in list(self.logins):
+                self._drop(t)
             token = secrets.token_urlsafe(32)
-            setup = bool(mem.get("pin_pending"))
-            self.logins[token] = Login(str(mem.get("name") or name).strip(), setup)
-        return True, "", token, setup
-
-    def set_pin(self, lg, pin):
-        """First-time PIN (or after an admin reset). Empty = no PIN, like on the PC."""
-        if pin and len(pin) < 4:
-            return False, "Use at least 4 characters."
-        path = profile_file(lg.name)
-        try:
-            mem = json.loads(path.read_text(encoding="utf-8"))
-            if pin:
-                salt = os.urandom(16).hex()
-                mem["pin"] = {"salt": salt, "hash": hash_pin(pin, salt)}
-            else:
-                mem["pin"] = None
-            mem["pin_pending"] = False
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
-        except (OSError, ValueError):
-            return False, "Could not save the PIN."
-        lg.setup = False
-        return True, ""
+            self.logins[token] = Login(my_name())
+        return True, "", token
 
     def agenda_ok(self):
         """Agenda mode is offered when the admin put the Google client file in place."""
         return (DATA / "agenda" / "client_secret.json").is_file()
 
     def can_tasks(self, lg):
-        """Tasks are allowed from the phone with --allow-admin, or for a person whose profile has
-        the "admin" (no folder limit) work right. Tasks still asks for the admin PIN."""
+        """Tasks are allowed from the phone with --allow-admin, or when your work rights are
+        "admin" (no folder limit). Tasks still ask for your PIN, and safe mode blocks them."""
         if self.allow_admin:
             return True
-        try:
-            mem = json.loads(profile_file(lg.name).read_text(encoding="utf-8"))
-            work = mem.get("work")
-            return isinstance(work, dict) and str(work.get("folder", "")).strip().lower() == "admin"
-        except (OSError, ValueError, AttributeError):
-            return False
+        mem = read_json(PROFILE)
+        work = mem.get("work") if isinstance(mem, dict) else None
+        return isinstance(work, dict) and str(work.get("folder", "")).strip().lower() == "admin"
 
     # ----- Bibi process -----
     def start(self, lg, mode):
-        modes = {"chat": []}                     # everybody starts with chat only
+        modes = {"chat": []}                     # chat is always there
         if self.agenda_ok():                     # Agenda: Google Calendar (needs the client file, see AGENDA_SETUP.md)
             modes["agenda"] = ["agenda"]
         if self.can_tasks(lg):                   # Tasks: --allow-admin, or the unrestricted "admin" work right
             modes["tasks"] = ["tasks"]
         if self.allow_admin:                     # Admin menu: only if the PC was started with --allow-admin
             modes["admin"] = ["admin"]
-        if mode not in modes or lg.setup:
+        if mode not in modes:
             return False
         with self.lock:
             if lg.session:
                 lg.session.stop()
-            lg.session = Session(modes[mode], self.script, user=lg.name if mode in ("chat", "agenda") else None)
+            lg.session = Session(modes[mode], self.script)
             lg.mode = mode
         return True
 
@@ -305,13 +274,10 @@ header .ghost{background:none;border-color:transparent;color:var(--mut);padding:
 #stop svg{width:18px;height:18px;fill:currentColor}
 </style></head><body>
 <div id="gate" class="hide"><form id="lf">
-<h1 id="gt">Bibi</h1><p id="gp">Log in with your name and PIN.</p>
-<input id="nm" placeholder="Your name" autocomplete="username" autocapitalize="none">
+<h1 id="gt">Bibi</h1><p id="gp">Log in with your PIN.</p>
 <input id="pn" type="password" placeholder="PIN" autocomplete="current-password">
-<input id="pn2" type="password" placeholder="Repeat PIN" class="hide" autocomplete="new-password">
 <div id="err" role="alert"></div>
 <button class="p" type="submit" id="go">Log in</button>
-<button type="button" id="skip" class="hide">Skip (no PIN)</button>
 </form></div>
 <div id="chat" class="hide">
 <header><span id="dot" title="Bibi has stopped"></span><span class="brand">Bibi</span>
@@ -323,16 +289,12 @@ header .ghost{background:none;border-color:transparent;color:var(--mut);padding:
 <button class="p" id="sd" onclick="send()" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button></div></div>
 <script>
 const $=id=>document.getElementById(id);
-let pos=0,busy=false,timer=null,setup=false,raw='',shown='',mode='chat',first=true;
+let pos=0,busy=false,timer=null,raw='',shown='',mode='chat',first=true;
 const log=$('log'),inp=$('in'),dot=$('dot');
 async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
 if(r.status==401||r.status==403){const d=await r.json().catch(()=>({}));if(d.error==='login')showGate();throw 0}return r.json()}
-function showGate(sp,name){clearInterval(timer);timer=null;raw='';$('chat').classList.add('hide');$('gate').classList.remove('hide');
-setup=!!sp;$('pn2').classList.toggle('hide',!sp);$('skip').classList.toggle('hide',!sp);$('nm').classList.toggle('hide',!!sp);
-$('gt').textContent=sp?'Welcome'+(name?', '+name:'')+'!':'Bibi';
-$('gp').textContent=sp?'Choose your own PIN (at least 4 characters).':'Log in with your name and PIN.';
-$('go').textContent=sp?'Save PIN':'Log in';$('pn').placeholder=sp?'New PIN':'PIN';$('pn').value=$('pn2').value='';$('err').textContent='';
-$('pn').autocomplete=sp?'new-password':'current-password';(sp?$('pn'):$('nm')).focus()}
+function showGate(){clearInterval(timer);timer=null;raw='';$('chat').classList.add('hide');$('gate').classList.remove('hide');
+$('pn').value='';$('err').textContent='';$('pn').focus()}
 function setMode(m){mode=m||'chat';document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));log.classList.toggle('plain',mode==='tasks'||mode==='admin');shown='\0'}
 function render(){if(raw===shown)return;shown=raw;const box=document.createDocumentFragment(),re=/^(?:You: |agenda> )(.*)$/gm;let last=0,m,n=0;
 const add=(cls,t)=>{const d=document.createElement('div');d.className=cls;if(cls==='bot')t.split(/(https?:\/\/[^\s]+)/).forEach(p=>{if(/^https?:\/\//.test(p)){const a=document.createElement('a');a.href=p;a.target='_blank';a.rel='noopener';a.textContent=p;d.appendChild(a)}else d.appendChild(document.createTextNode(p))});else d.textContent=t;box.appendChild(d);n++};
@@ -346,15 +308,13 @@ $('tabs').classList.toggle('hide',document.querySelectorAll('#tabs button:not(.h
 $('gate').classList.add('hide');$('chat').classList.remove('hide');$('who').textContent=name;
 raw='';first=true;pos=0;setMode(m);render();if(!timer)timer=setInterval(poll,500);poll()}
 async function boot(){const d=await fetch('/me').then(r=>r.json()).catch(()=>({}));
-if(!d.user)return showGate();if(d.setup)return showGate(true,d.user);showChat(d.user,d.tasks,d.mode,d.agenda)}
+if(!d.user)return showGate();showChat(d.user,d.tasks,d.mode,d.agenda)}
 $('lf').addEventListener('submit',async e=>{e.preventDefault();$('err').textContent='';
-const r=await fetch(setup?'/setpin':'/login',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify(setup?{pin:$('pn').value,pin2:$('pn2').value}:{name:$('nm').value,pin:$('pn').value})}).then(r=>r.json()).catch(()=>({error:'No connection.'}));
-$('pn').value=$('pn2').value='';
+const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({pin:$('pn').value})}).then(r=>r.json()).catch(()=>({error:'No connection.'}));
+$('pn').value='';
 if(r.error){$('err').textContent=r.error;return}
-if(r.setup)return showGate(true,r.user);showChat(r.user,r.tasks,r.mode,r.agenda)});
-$('skip').onclick=async()=>{const r=await fetch('/setpin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:'',pin2:''})}).then(r=>r.json());
-if(r.error){$('err').textContent=r.error;return}showChat(r.user,r.tasks,r.mode,r.agenda)};
+showChat(r.user,r.tasks,r.mode,r.agenda)});
 async function logout(){await fetch('/logout',{method:'POST'});raw='';showGate()}
 async function start(m){const r=await api('/start',{mode:m});if(r.ok){pos=0;raw='';setMode(m);render()}}
 function secret(){const t=raw.split('\n').pop();return /\bpin\b[^\n]*:\s*$/i.test(t)}
@@ -446,7 +406,7 @@ def make_handler(app):
                 if not self._authed():
                     return self._json({"error": "no access"}, 401)
                 lg = self._who()[1]
-                return self._json({"user": lg.name if lg else None, "setup": bool(lg and lg.setup),
+                return self._json({"user": lg.name if lg else None,
                                    "tasks": bool(lg and app.can_tasks(lg)), "agenda": app.agenda_ok(),
                                    "mode": lg.mode if lg else None})
             if u.path == "/out":
@@ -478,12 +438,11 @@ def make_handler(app):
                 return self._json({"error": "bad request"}, 400)
 
             if self.path == "/login":
-                ok, msg, tok, setup = app.login(self.client_address[0], str(body.get("name", "")),
-                                                str(body.get("pin", "")))
+                ok, msg, tok = app.login(self.client_address[0], str(body.get("pin", "")))
                 if not ok:
                     return self._json({"error": msg}, 401)
                 lg = app.get(tok)
-                return self._json({"ok": True, "user": lg.name, "setup": setup, "tasks": app.can_tasks(lg), "agenda": app.agenda_ok(), "mode": None}, headers=[
+                return self._json({"ok": True, "user": lg.name, "tasks": app.can_tasks(lg), "agenda": app.agenda_ok(), "mode": None}, headers=[
                     ("Set-Cookie", f"bibi_session={tok}; Path=/; HttpOnly; SameSite=Strict")])
             if self.path == "/logout":
                 app.logout(self._who()[0] or "")
@@ -493,14 +452,6 @@ def make_handler(app):
             lg = self._gate()
             if not lg:
                 return
-            if self.path == "/setpin":
-                if not lg.setup:
-                    return self._json({"error": "No PIN change needed."}, 400)
-                pin, pin2 = str(body.get("pin", "")), str(body.get("pin2", ""))
-                if pin != pin2:
-                    return self._json({"error": "The two PINs did not match."}, 400)
-                ok, msg = app.set_pin(lg, pin)
-                return self._json({"ok": True, "user": lg.name} if ok else {"error": msg}, 200 if ok else 400)
             if self.path == "/start":
                 return self._json({"ok": app.start(lg, str(body.get("mode", "")))})
             if self.path == "/send":
@@ -556,7 +507,7 @@ def main():
     srv = ThreadingHTTPServer((host, a.port), make_handler(app))
     print("Bibi web is running. Open this link on your phone (Tailscale must be on):\n")
     print(f"    http://{host}:{a.port}/?key={key}\n")
-    print("Keep that link private. Everyone then logs in with their name and PIN.")
+    print("Keep that link private. You then log in with your PIN (ai bibi admin, menu 6, sets it).")
     print("Press Ctrl+C here to stop.")
     try:
         srv.serve_forever()

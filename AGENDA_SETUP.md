@@ -45,13 +45,20 @@ In agenda mode:
 |---|---|
 | `/today` `/week` `/month` | list + short summary of what you have to do (week = until Sunday, month = until the end of the month) |
 | `/add dentist friday 14:00` | Bibi shows the event, you type `y`, it is saved to Google (and your phone) |
+| `/delete dentist friday` | Bibi shows the matching event, you type `y`, it is deleted (also on your phone) |
 | any question | e.g. "what do I have on Thursday?", "am I free tomorrow afternoon?" |
 | `/connect` `/disconnect` | log in again / remove the login |
 | `/back` | back to the normal chat |
 
 ## Safety
-* Bibi can only **read** and **add**. She can't change or delete events.
-* Every new event needs your `y` first.
+* Bibi can **read**, **add** and **delete** events. She can't edit them (to move one she deletes
+  it and adds the new one, and you confirm both).
+* Every new event and every deletion needs your `y` first. The program asks, not the model.
+* She deletes **one event at a time** (at most 3 after one request). If several events match
+  she asks which one. For a repeating event only that one occurrence is deleted, never the
+  whole series. Read-only calendars (holidays, other people's) can't be touched.
+* Deleted events usually stay in Google Calendar's **Bin** for a while (calendar.google.com >
+  Bin), so you can restore a mistake. Guests of a deleted event are not notified.
 * The login is saved per person as a token in `DATA\agenda\<name>.token.json`
   (no password). `DATA` is off limits for work mode, so no agent can read it.
 * Remove access any time: `/disconnect`, or at https://myaccount.google.com/permissions

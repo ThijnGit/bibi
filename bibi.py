@@ -1,52 +1,37 @@
 #!/usr/bin/env python3
 r"""
-Bibi: a local chat AI that remembers things about each person who uses it.
-
-Every person has their OWN memory file. When someone starts Bibi, it asks who
-is chatting and loads only that person's file, so the model never sees
-anything about the other users.
+Bibi: a local chat AI that remembers things about YOU (one person).
 
 How the "learning" works: the model itself never changes. After each
-conversation, Bibi asks the model to pull out new facts the person stated and
-a short summary, and saves them to that person's file. Next time, the file is
+conversation, Bibi asks the model to pull out new facts you stated and a short
+summary, and saves them in your profile (profile.json). Next time, the file is
 loaded into the system prompt.
 
 Env vars:
     LLM_URL          default http://localhost:1234/v1
     LLM_MODEL        model ID from LM Studio
     LLM_REASONING    optional: low / medium / high / none
-    BIBI_DATA        folder for all PRIVATE data (default: C:\Tools\Private_Info_BiBi)
-                     profiles go in its users\ subfolder. Not kept by git.
-    BIBI_GENERAL     folder for the GENERAL answers everybody shares (default:
-                     General_Info_BiBi next to this program). Kept by git.
-    BIBI_SHOW_USERS  set to 1 to list existing names at the login screen
+    BIBI_DATA        folder for all PRIVATE data (default: C:\\Tools\\Private_Info_BiBi):
+                     profile.json, security.json (your PIN + safe mode), tasks, scripts...
+                     Not kept by git.
+    BIBI_GENERAL     folder for the GENERAL answers (default: General_Info_BiBi next to
+                     this program). Kept by git.
 
-'python bibi.py admin' (ai bibi admin) is for the ADMIN. It asks for the admin
-PIN (set the first time) and lets you change Bibi's general behaviour for
-everyone: add, edit or remove the personalities people can choose from, set the
-default personality and general style, review or edit the stored general
-answers, review the helper functions Bibi writes to fetch live data (weather,
-news, prices; they only run after the admin approved them). Each helper is PUBLIC (general info
-for everyone, no file access) or PRIVATE (needs one person's files or data: only
-that person can use it, read-only inside their work folder); Bibi proposes the
-scope, the program double-checks it, the admin can change it, and create or
-manage people's profiles, including who may use work mode. Only admin mode adds
-personalities or profiles; people just choose from what exists.
-Personalities are plain files in DATA\personalities\ too.
-The admin can also chat with Bibi about what she has learned and what she did
-for people (menu 7). She sees all profiles and conversation notes, but no PINs.
-Menu 8 is work mode for the admin: any folder, also Bibi's own program folder.
-Menu 9 asks Bibi if she wants to improve her helper functions or her own code.
-Menu 10 queues agent tasks (title, instructions, folder, commands yes/no). Run
-them later with 'python bibi.py tasks' (ai bibi tasks): pick one or run all
-pending; each change and command still needs your OK. Saved in DATA\tasks.json.
-Each person picks their own personality, adaptation and style inside a chat
-(/setup, /personality, /adapt).
+MODES
+    chat             the normal conversation ('ai bibi')
+    /work            work mode: Bibi reads and changes files in your work folder and may run
+                     commands (each change and command needs your OK). See bibi_work.py.
+    /agenda          agenda mode: your Google Calendar (see bibi_agenda.py, AGENDA_SETUP.md)
+    admin            'python bibi.py admin' (ai bibi admin): Bibi's behaviour and settings,
+                     your PIN, work rights, helper approvals, tasks. Asks your PIN.
+    tasks            'python bibi.py tasks' (ai bibi tasks): run the tasks you queued in admin
+    SAFE MODE        /safe on  -> Bibi can still chat and READ files, but nothing on this PC can
+                     be changed or run (no file changes, no commands, no tasks). This is
+                     enforced in the code, not just asked of the model. /safe off needs your
+                     PIN. 'ai bibi safe' shows or changes it from the command line too.
 
-Work mode: the coding-agent tools of 'ai work' (read and change files, run
-commands in a project folder) also work inside Bibi, but only for people the
-admin gave work rights (Profiles, "w N"). The admin picks one folder per person
-and whether commands are allowed. See bibi_work.py.
+Your PIN lives in security.json next to your profile, apart from your memory. It protects the
+admin menu, the tasks, changing the PIN, switching safe mode off and (if you use it) the web page.
 
 Commands while chatting:
     /memory          show everything Bibi remembers about you
@@ -54,22 +39,17 @@ Commands while chatting:
     /forget N        delete fact number N   (/forget all  wipes your memory)
     /save            let Bibi learn from the conversation so far
     /pin             set, change or remove your PIN
-    /share on|off    let your favorites (color, food, ...) count towards Bibi's own
-                     favorites, anonymously (default: on)
-    /bibi            show Bibi's own favorites
-    /setup           pick your own personality, adaptation and style in one go
-    /work            work mode: let Bibi read and change files in your project folder
-                     (only if the admin gave you the right)
-    /agenda          agenda mode: Bibi sees your Google Calendar, summarizes your day,
-                     week or month and adds events (see bibi_agenda.py, AGENDA_SETUP.md).
-                     Ask about your agenda in normal chat and she offers to open it.
+    /safe [on|off]   show, switch on, or (with your PIN) switch off safe mode
+    /setup           pick your personality, adaptation and style in one go
+    /work            work mode (needs work rights: ai bibi admin, menu 4)
+    /agenda          agenda mode
     /place CITY      your home town, used for local questions like the weather
     /personality     choose a ready-made personality (/personality N, or none)
     /adapt on|off    let Bibi adapt to how you write and talk (/adapt reset forgets it)
     /quick on|off    instant answers for general questions (they use a neutral style)
     /qa              show how many general questions Bibi has stored  (/qa clear wipes them)
     /style           show how you told Bibi to talk to you (change it with /setup)
-    /switch          save, clear the screen and let someone else log in
+    /commands        the commands you approved before (/commands forget N, /commands clear)
     /exit            save what was learned and quit
 """
 import builtins
@@ -84,43 +64,49 @@ import re
 import shutil
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import msvcrt  # Windows console: lets us see keys typed while Bibi is answering
+except ImportError:
+    msvcrt = None
+
 from openai import OpenAI
 
-from bibi_agenda import AgendaAgent, run_agenda, wants_agenda
-from bibi_llm import CODE_MODEL, ensure_loaded
-from bibi_qa import LIVE_WORDS, QAMemory, is_cacheable, migrate_folder, tokens
+from bibi_agenda import AgendaAgent, HELP as AGENDA_HELP, run_agenda, wants_agenda
+from bibi_automation import AutomationNotes, improve_task_part, looks_like_task, note_after_task
+from bibi_qa import STOPWORDS, LIVE_WORDS, QAMemory, is_cacheable, migrate_folder, tokens
 from bibi_skills import SkillStore, classify, lint, parse_skill, uses_files
 from bibi_work import CommandApprovals, WorkAgent, check_base, rules as work_rules
 
 BASE_URL = os.getenv("LLM_URL", "http://localhost:1234/v1")
 MODEL = os.getenv("LLM_MODEL", "local-model")
+CODE_MODEL = os.getenv("LLM_CODE_MODEL", "qwen/qwen3.5-9b").strip()  # "" = no separate coding model
 # Coding questions and work mode go to a coding model. Set LLM_CODE_MODEL to another
 # LM Studio model ID, or to an empty value to use the normal model for everything.
-# (CODE_MODEL comes from bibi_llm.py, which also loads it with context length 16384
+# (LM Studio loads it by itself with the settings you chose for it there;
 # and GPU offload 32 the first time it is needed.)
 WORK_MODEL = CODE_MODEL or MODEL
 # Agenda mode is about planning and language, not code: it uses the normal model
 # (Gemma). Set LLM_AGENDA_MODEL to use another model for it.
 AGENDA_MODEL = os.getenv("LLM_AGENDA_MODEL", "").strip() or MODEL
 DATA_DIR = Path(os.getenv("BIBI_DATA") or r"C:\Tools\Private_Info_BiBi")
-USERS_DIR = DATA_DIR / "users"          # one file per person
-TASK_SCRIPTS_DIR = USERS_DIR / "scripts"  # scripts Bibi makes for admin tasks: private, never in a project folder
-LEGACY_FILE = Path(__file__).with_name("bibi_memory.json")  # from the single-user version
+PROFILE_FILE = DATA_DIR / "profile.json"        # everything Bibi remembers about you + your settings
+SECURITY_FILE = DATA_DIR / "security.json"      # your PIN and safe mode (kept apart from your memory)
+APPROVALS_FILE = DATA_DIR / "approved_commands.json"  # commands you approved before
+TASK_SCRIPTS_DIR = DATA_DIR / "scripts"         # scripts Bibi makes for tasks: private, never in a project folder
+OLD_USERS_DIR = DATA_DIR / "users"              # the old multi-user layout (only read when upgrading)
+LEGACY_FILE = Path(__file__).with_name("bibi_memory.json")  # from the first single-user version
 MAX_FACTS_IN_PROMPT = 60
 MAX_SUMMARIES = 5
+AGENDA_PERSON = "me"                            # your Google login is kept in agenda\me.token.json
 
-# Bibi's own favorites come from anonymous counts across all users.
-TRAITS_FILE = DATA_DIR / "bibi_traits.json"
-TOPICS = ("color", "animal", "food", "music", "season", "hobby")
-MIN_VOTES = int(os.getenv("BIBI_MIN_VOTES", "3"))  # people needed before Bibi adopts a favorite
-
-# Admin settings (python bibi.py admin): Bibi's general behaviour for everyone.
+# Settings (python bibi.py admin): Bibi's general behaviour.
 GENERAL_FILE = DATA_DIR / "general.json"   # default personality + general style
-ADMIN_FILE = DATA_DIR / "admin.json"       # admin PIN
+ADMIN_FILE = DATA_DIR / "admin.json"       # old admin PIN (only read when upgrading)
 
 # General questions and answers are shared by everybody and contain nothing personal,
 # so they do NOT live in DATA_DIR (Private_Info_BiBi is in .gitignore). They live in
@@ -186,28 +172,11 @@ PERSONA = (
     "about them when it fits, but never invent memories: if you are not sure "
     "about something, ask. Notice their habits (for example how they greet "
     "you) and mention them naturally now and then, without overdoing it. "
-    "You only know what is listed below about the person you are talking to. "
-    "Other people may also use this computer, but you know nothing about them "
-    "and must never guess or talk about them."
+    "You only know what is listed below about the person you are talking to."
 )
 
 client = OpenAI(base_url=BASE_URL, api_key="local")
 
-
-# Every request goes through ensure_loaded(), so switching between Gemma and Qwen always
-# unloads/loads the right model first - also for the small helper calls (agenda check,
-# learning, Q&A, skills) that used to talk to Gemma while Qwen was still loaded.
-_raw_create = client.chat.completions.create
-
-
-def _create_with_swap(*args, **kwargs):
-    m = kwargs.get("model")
-    if m:
-        ensure_loaded(m)
-    return _raw_create(*args, **kwargs)
-
-
-client.chat.completions.create = _create_with_swap
 EXTRA = {}
 if os.getenv("LLM_REASONING"):
     EXTRA["reasoning_effort"] = os.getenv("LLM_REASONING")
@@ -226,33 +195,26 @@ def slugify(name):
     return "_".join(p for p in s.split("_") if p)[:40]
 
 
-def approvals_for(name):
-    """The commands this person approved before (private, one file per person)."""
-    return CommandApprovals(USERS_DIR / "approved_commands" / f"{slugify(name)}.json")
-
-
-def profile_path(name):
-    return USERS_DIR / f"user_{slugify(name)}.json"
+def approvals_for(name=None):
+    """The commands you approved before (one private file)."""
+    return CommandApprovals(APPROVALS_FILE)
 
 
 def new_memory(name):
-    return {"name": name.strip(), "pin": None, "facts": [], "summaries": [],
-            "sessions": 0, "last_seen": None, "likes": {}, "share": True, "style": {},
+    return {"name": name.strip(), "facts": [], "summaries": [],
+            "sessions": 0, "last_seen": None, "style": {},
             "personality": None, "adapt": False, "talk_style": "", "quick": True,
-            "pin_pending": False, "place": "", "work": None}
+            "place": "", "work": None}
 
 
 def load_memory(path):
     try:
         mem = json.loads(path.read_text(encoding="utf-8"))
-        mem.setdefault("likes", {})
-        mem.setdefault("share", True)
         mem.setdefault("style", {})
         mem.setdefault("personality", None)
         mem.setdefault("adapt", False)
         mem.setdefault("talk_style", "")
         mem.setdefault("quick", True)
-        mem.setdefault("pin_pending", False)
         mem.setdefault("place", "")
         mem.setdefault("work", None)
         return mem
@@ -264,7 +226,7 @@ def load_memory(path):
 
 
 def save_memory(mem, path):
-    USERS_DIR.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(mem, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
@@ -281,72 +243,7 @@ def add_fact(mem, text, source="learned"):
     return True
 
 
-# ---------- Bibi's own favorites (anonymous, shared by everyone) ----------
-# Only counts are stored, e.g. {"color": {"blue": 3, "red": 1}}. No names.
-# Each person's own choice is also kept in their own profile, so it can be
-# changed or taken back (/share off, /forget all).
-def load_traits():
-    try:
-        traits = json.loads(TRAITS_FILE.read_text(encoding="utf-8"))
-        traits.setdefault("topics", {})
-        return traits
-    except Exception:
-        return {"topics": {}}
-
-
-def save_traits(traits):
-    TRAITS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = TRAITS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(traits, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(TRAITS_FILE)
-
-
-def _remove_vote(traits, topic, value):
-    counts = traits["topics"].get(topic, {})
-    if value in counts:
-        counts[value] -= 1
-        if counts[value] <= 0:
-            del counts[value]
-    if not counts:
-        traits["topics"].pop(topic, None)
-
-
-def vote(mem, topic, value):
-    """Count this person's favorite for a topic (one vote per person per topic)."""
-    old = mem["likes"].get(topic)
-    if old == value:
-        return False
-    traits = load_traits()
-    if old:
-        _remove_vote(traits, topic, old)
-    counts = traits["topics"].setdefault(topic, {})
-    counts[value] = counts.get(value, 0) + 1
-    mem["likes"][topic] = value
-    save_traits(traits)
-    return True
-
-
-def retract_votes(mem):
-    """Take back all of this person's votes."""
-    if not mem["likes"]:
-        return
-    traits = load_traits()
-    for topic, value in mem["likes"].items():
-        _remove_vote(traits, topic, value)
-    mem["likes"] = {}
-    save_traits(traits)
-
-
-def bibi_favorites():
-    """Most popular value per topic, once at least MIN_VOTES people voted."""
-    favs = {}
-    for topic, counts in load_traits()["topics"].items():
-        if sum(counts.values()) >= MIN_VOTES:
-            favs[topic] = max(counts, key=counts.get)
-    return favs
-
-
-# ---------- personalities (ready-made profiles anyone can choose) ----------
+# ---------- personalities (ready-made profiles you can choose) ----------
 PERSONALITIES_DIR = DATA_DIR / "personalities"
 BUILTIN_PERSONALITIES = {
     "friend": {
@@ -490,96 +387,303 @@ def ask_new_pin(optional=True):
         print("The two PINs did not match, try again.")
 
 
-def check_pin(mem):
+# ---------- security: your PIN and safe mode ----------
+def load_security():
+    """{'pin': record or None, 'safe_mode': bool}. If the file can't be read we FAIL CLOSED:
+    safe mode counts as ON, so a damaged file never unlocks anything."""
+    try:
+        sec = json.loads(SECURITY_FILE.read_text(encoding="utf-8-sig"))
+        if not isinstance(sec, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
+        return {"pin": None, "safe_mode": False}
+    except Exception:
+        return {"pin": None, "safe_mode": True, "broken": True}
+    pin = sec.get("pin")
+    if not (isinstance(pin, dict) and "salt" in pin and "hash" in pin):
+        pin = None
+    return {"pin": pin, "safe_mode": bool(sec.get("safe_mode", False))}
+
+
+def save_security(sec):
+    SECURITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SECURITY_FILE.with_suffix(".tmp")
+    data = {"pin": sec.get("pin"), "safe_mode": bool(sec.get("safe_mode"))}
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(SECURITY_FILE)
+
+
+def safe_mode_on():
+    """True while safe mode is on. Read from the file every time, so a change made in another
+    window (or from the phone) counts immediately."""
+    return load_security()["safe_mode"]
+
+
+def check_pin(holder):
+    """Ask for the PIN (3 tries). holder is a dict with a 'pin' record."""
+    rec = holder.get("pin")
+    if not rec:
+        return True
     for _ in range(3):
         pin = read_pin("PIN: ")
-        if hmac.compare_digest(hash_pin(pin, mem["pin"]["salt"]), mem["pin"]["hash"]):
+        if hmac.compare_digest(hash_pin(pin, rec["salt"]), rec["hash"]):
             return True
         print("Wrong PIN.")
     return False
 
 
-def change_pin(mem, path):
+def set_pin_flow():
+    """/pin and admin menu 6: set, change or remove your PIN."""
+    sec = load_security()
+    if sec.get("broken"):
+        print(f"(the security file is unreadable, fix or delete it: {SECURITY_FILE})")
+        return
+    if sec["pin"]:
+        print("Type your current PIN first.")
+        if not check_pin(sec):
+            print("Wrong PIN, nothing changed.")
+            return
     record = ask_new_pin(optional=False)
-    mem["pin"] = record
-    save_memory(mem, path)
-    print("PIN set. You will need it the next time you log in." if record
-          else "PIN removed.")
+    if record is None:
+        if not sec["pin"]:
+            print("No PIN set.")
+            return
+        if sec["safe_mode"]:
+            print("Safe mode is on, so the PIN can't be removed. Switch safe mode off first (/safe off).")
+            return
+    sec["pin"] = record
+    save_security(sec)
+    print("PIN set. It protects the admin menu, tasks and safe mode." if record else "PIN removed.")
 
 
-# ---------- login ----------
-def import_legacy():
-    """Move memory from the old single-user bibi_memory.json into a profile."""
-    if not LEGACY_FILE.exists():
-        return
-    print("Found memory from the old single-user version of Bibi.")
-    name = input("Whose memory is this? (type a name, or press Enter to skip): ").strip()
-    if not slugify(name):
-        return
+def set_safe_mode(on):
+    """Switch safe mode on or off. Returns the message to show."""
+    sec = load_security()
+    if sec.get("broken"):
+        return f"(the security file is unreadable, fix or delete it: {SECURITY_FILE})"
+    if on:
+        if sec["safe_mode"]:
+            return "Safe mode is already ON."
+        if not sec["pin"]:
+            return ("Set a PIN first (/pin). Without a PIN anyone could switch safe mode "
+                    "off again, so it would protect nothing.")
+        sec["safe_mode"] = True
+        save_security(sec)
+        return ("Safe mode is ON. Bibi can chat and read files, but nothing on this PC can be "
+                "changed or run until you type /safe off and your PIN.")
+    if not sec["safe_mode"]:
+        return "Safe mode is already off."
+    if sec["pin"] and not check_pin(sec):
+        return "Wrong PIN. Safe mode stays ON."
+    sec["safe_mode"] = False
+    save_security(sec)
+    return "Safe mode is OFF. Bibi can change files and run commands again (each still needs your OK)."
+
+
+def safe_status():
+    if safe_mode_on():
+        return ("Safe mode is ON: Bibi can chat and read, but nothing on this PC can be changed "
+                "or run. Switch it off with /safe off (needs your PIN).")
+    return "Safe mode is off. Switch it on with /safe on."
+
+
+def safe_command(arg):
+    """/safe, /safe on, /safe off"""
+    arg = arg.strip().lower()
+    if arg in ("on", "off"):
+        print(set_safe_mode(arg == "on"))
+    else:
+        print(safe_status())
+        print("Use /safe on or /safe off.")
+
+
+def safe_menu(words=()):
+    """'ai bibi safe [on|off]' and menu 11 of the admin."""
+    words = [w.lower() for w in words]
+    for w in words:
+        if w in ("on", "off"):
+            print(set_safe_mode(w == "on"))
+            return
+    print(safe_status())
+    ans = input("Turn safe mode [on/off]? (Enter = leave it): ").strip().lower()
+    if ans in ("on", "off"):
+        print(set_safe_mode(ans == "on"))
+
+
+# ---------- your profile (one person) ----------
+def _read_json(path):
     try:
-        old = json.loads(LEGACY_FILE.read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except Exception:
-        print("(could not read the old file, skipping)")
+        return None
+
+
+def _migrate_files(name):
+    """Move what the old multi-user layout kept per person into the single-user layout.
+    Safe to run twice: it never overwrites something that already exists."""
+    # task scripts: users\scripts -> scripts (and fix the paths saved in tasks.json)
+    old = OLD_USERS_DIR / "scripts"
+    if old.is_dir():
+        TASK_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        for f in list(old.iterdir()):
+            dest = TASK_SCRIPTS_DIR / f.name
+            if not dest.exists():
+                try:
+                    shutil.move(str(f), str(dest))
+                except OSError as e:
+                    print(f"(could not move {f.name}: {e})")
+        try:
+            old.rmdir()
+        except OSError:
+            pass
+        tasks = _read_json(TASKS_FILE)
+        if isinstance(tasks, list):
+            prefix = str(old).replace("/", "\\").lower().rstrip("\\") + "\\"
+            changed = False
+            for t in tasks:
+                sc = t.get("script") if isinstance(t, dict) else None
+                if isinstance(sc, str) and sc.replace("/", "\\").lower().startswith(prefix):
+                    t["script"] = str(TASK_SCRIPTS_DIR / re.split(r"[\\/]", sc)[-1])
+                    changed = True
+            if changed:
+                TASKS_FILE.write_text(json.dumps(tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+    # commands you approved before: your own list and the admin's list, merged
+    if not APPROVALS_FILE.exists():
+        items = []
+        for who in {"admin", slugify(name)}:
+            data = _read_json(OLD_USERS_DIR / "approved_commands" / f"{who}.json")
+            if isinstance(data, list):
+                items += [x for x in data if isinstance(x, list) and len(x) == 2 and x not in items]
+        if items:
+            APPROVALS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    # your Google login for agenda mode
+    agenda = DATA_DIR / "agenda"
+    dest = agenda / f"{AGENDA_PERSON}.token.json"
+    if agenda.is_dir() and not dest.exists():
+        for who in (re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_"), "admin"):
+            src = agenda / f"{who}.token.json"
+            if who and src.is_file():
+                shutil.copy2(src, dest)
+                break
+    # private helper functions that belonged to you (as "admin" or by your name) are yours now
+    folder = DATA_DIR / "skills"
+    if folder.is_dir():
+        for f in folder.glob("*.json"):
+            meta = _read_json(f)
+            if (isinstance(meta, dict) and meta.get("scope") == "private"
+                    and str(meta.get("owner", "")).lower() in ("admin", name.lower())
+                    and meta.get("owner") != name):
+                meta["owner"] = name
+                try:
+                    f.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
+
+
+def migrate_to_single_user():
+    """Upgrade from the old version with several people. Runs once, when there is no
+    profile.json yet but old profiles exist. Nothing is deleted without asking."""
+    if PROFILE_FILE.exists() or not OLD_USERS_DIR.is_dir():
         return
+    people = []
+    for p in sorted(OLD_USERS_DIR.glob("user_*.json")):
+        d = _read_json(p)
+        if isinstance(d, dict):
+            people.append((p, d))
+    if not people:
+        _migrate_files("me")
+        return
+    if len(people) == 1:
+        chosen_path, d = people[0]
+    else:
+        print("\nBibi is now made for ONE person. These profiles were found:\n")
+        for i, (p, dd) in enumerate(people, 1):
+            print(f"  {i}. {dd.get('name', p.stem)}  ({dd.get('sessions', 0)} chats)")
+        while True:
+            ans = input("\nWhich one is you? Type its number: ").strip()
+            if ans.isdigit() and 1 <= int(ans) <= len(people):
+                chosen_path, d = people[int(ans) - 1]
+                break
+    name = str(d.get("name") or chosen_path.stem[len("user_"):] or "me").strip()
+    # your PIN: the old admin PIN if there was one, else this profile's own PIN
+    if not SECURITY_FILE.exists():
+        admin = _read_json(ADMIN_FILE)
+        pin = admin.get("pin") if isinstance(admin, dict) else None
+        if not isinstance(pin, dict):
+            pin = d.get("pin")
+        save_security({"pin": pin if isinstance(pin, dict) else None, "safe_mode": False})
+    for key in ("pin", "pin_pending", "likes", "share"):
+        d.pop(key, None)
+    d["name"] = name
     mem = new_memory(name)
-    mem["pin_pending"] = True
-    for key in ("facts", "summaries", "sessions", "last_seen"):
-        if key in old:
-            mem[key] = old[key]
-    save_memory(mem, profile_path(name))
-    LEGACY_FILE.replace(LEGACY_FILE.with_suffix(".imported.json"))
-    print(f"Imported as '{name}'.\n")
-
-
-def pick_user():
-    """Ask who is chatting. Returns (path, mem) or None to quit."""
-    web_user = os.getenv("BIBI_WEB_USER")
-    if web_user:  # started by bibi_web.py, which already checked the name and PIN
-        path = profile_path(web_user)
-        mem = load_memory(path) if path.exists() else None
-        return (path, mem) if mem else None
-    clear()
-    print("==========================================")
-    print("   BIBI - your companion who remembers")
-    print("==========================================\n")
-    if not (USERS_DIR.exists() and any(USERS_DIR.glob("user_*.json"))):
-        print("There are no profiles yet. Ask the admin to create one "
-              "(python bibi.py admin).\n")
-
-    if os.getenv("BIBI_SHOW_USERS") == "1" and USERS_DIR.exists():
-        names = []
-        for p in sorted(USERS_DIR.glob("user_*.json")):
+    mem.update(d)
+    save_memory(mem, PROFILE_FILE)
+    _migrate_files(name)
+    if ADMIN_FILE.exists():
+        try:
+            ADMIN_FILE.replace(ADMIN_FILE.with_name("admin.migrated.json"))
+        except OSError:
+            pass
+    print(f"\nBibi is now set up for one person: {name}. Your memory, work rights and PIN were kept.")
+    print("(The PIN is the old admin PIN if there was one.)")
+    rest = f"the {len(people)} old profile file(s), the other people's saved logins and command approvals"
+    if input(f"Delete {rest} now? [y/N] ").strip().lower() in ("y", "yes", "j", "ja"):
+        for p, _d in people:
             try:
-                names.append(json.loads(p.read_text(encoding="utf-8"))["name"])
-            except Exception:
+                p.unlink()
+            except OSError:
                 pass
-        if names:
-            print("Known users: " + ", ".join(names) + "\n")
+        shutil.rmtree(OLD_USERS_DIR / "approved_commands", ignore_errors=True)
+        agenda = DATA_DIR / "agenda"
+        if agenda.is_dir():
+            for tok in agenda.glob("*.token.json"):
+                if tok.name != f"{AGENDA_PERSON}.token.json":
+                    try:
+                        tok.unlink()
+                    except OSError:
+                        pass
+        try:
+            (DATA_DIR / "bibi_traits.json").unlink()
+        except OSError:
+            pass
+        try:
+            OLD_USERS_DIR.rmdir()
+        except OSError:
+            pass
+        print("Old profiles removed.")
+    else:
+        try:
+            chosen_path.replace(chosen_path.with_name(chosen_path.stem + ".migrated.json"))
+        except OSError:
+            pass
+        print(f"Left as they were in {OLD_USERS_DIR} (not used any more). Delete that folder when you like.")
 
-    while True:
-        name = input("Who is chatting? (type your name, or /quit): ").strip()
-        if name == "/quit":
-            return None
-        if not slugify(name):
-            continue
-        path = profile_path(name)
 
-        if path.exists():
-            mem = load_memory(path)
-            if mem is None:
-                continue
-            if mem.get("pin") and not check_pin(mem):
-                continue
-            if mem.get("pin_pending"):  # profile made (or PIN reset) by the admin
-                print("Welcome! Choose your own PIN for this profile.")
-                mem["pin"] = ask_new_pin(optional=True)
-                mem["pin_pending"] = False
-                save_memory(mem, path)
-                print("PIN set. You will need it the next time you log in." if mem["pin"]
-                      else "No PIN set. You can add one any time with /pin.")
-            return path, mem
-
-        print(f"I don't know '{name}'. Ask the admin to create a profile for you.")
+def ensure_profile():
+    """Your profile: migrate from the old layout if needed, or make a new one.
+    Returns (path, mem)."""
+    migrate_to_single_user()
+    if PROFILE_FILE.exists():
+        mem = load_memory(PROFILE_FILE)
+        if mem:
+            return PROFILE_FILE, mem
+    name = ""
+    while not slugify(name):
+        name = input("Hi, I'm Bibi! What should I call you? ").strip()
+    mem = new_memory(name)
+    if LEGACY_FILE.exists():  # the first single-user version of Bibi
+        old = _read_json(LEGACY_FILE)
+        if isinstance(old, dict):
+            for key in ("facts", "summaries", "sessions", "last_seen"):
+                if key in old:
+                    mem[key] = old[key]
+            try:
+                LEGACY_FILE.replace(LEGACY_FILE.with_suffix(".imported.json"))
+            except OSError:
+                pass
+            print("(Imported your memory from the old bibi_memory.json.)")
+    save_memory(mem, PROFILE_FILE)
+    return PROFILE_FILE, mem
 
 
 # ---------- per-person setup (/setup) ----------
@@ -732,32 +836,24 @@ def general_style_lines(gen):
             for key, label, _q in ADMIN_QUESTIONS if gen["style"].get(key)]
 
 
-def save_admin(admin):
-    ADMIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ADMIN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(admin, indent=2), encoding="utf-8")
-    tmp.replace(ADMIN_FILE)
-
-
 def admin_login():
-    """Ask for the admin PIN (chosen the first time). True if allowed in."""
-    if not ADMIN_FILE.exists():
-        print("First time in admin mode. Set an admin PIN so only you can change")
-        print("Bibi's general behaviour.")
-        save_admin({"pin": ask_new_pin(optional=True)})
-        return True
-    try:
-        admin = json.loads(ADMIN_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        print(f"(admin file is unreadable, fix or delete it: {ADMIN_FILE})")
+    """Ask for your PIN (chosen the first time). True if allowed in."""
+    sec = load_security()
+    if sec.get("broken"):
+        print(f"(the security file is unreadable, fix or delete it: {SECURITY_FILE})")
         return False
-    return check_pin(admin) if admin.get("pin") else True
+    if not sec["pin"]:
+        print("You have no PIN yet. It protects the admin menu, the tasks and safe mode.")
+        record = ask_new_pin(optional=True)
+        if record:
+            sec["pin"] = record
+            save_security(sec)
+        return True
+    return check_pin(sec)
 
 
 def admin_pin():
-    record = ask_new_pin(optional=False)
-    save_admin({"pin": record})
-    print("Admin PIN set." if record else "Admin PIN removed.")
+    set_pin_flow()
 
 
 def admin_edit_personality(key, options):
@@ -905,24 +1001,24 @@ def work_label(d):
 
 
 def admin_work_rights(path, d):
-    """Give or take away a person's right to use work mode."""
-    print(f"\nWork rights for {d.get('name')}: {describe_work(d.get('work'))}\n")
-    print("Work mode lets this person ask Bibi to read and change files in ONE folder.")
-    print("  [f] files only: Bibi reads and changes files there; each change needs their OK.")
-    print("  [c] files and commands: Bibi may also run shell commands (each needs their OK).")
-    print("      A shell command is not limited to the folder, so only choose this for")
-    print("      people you fully trust.")
-    print("  [n] no work rights")
+    """Choose what work mode (/work) may do."""
+    print(f"\nWork rights: {describe_work(d.get('work'))}\n")
+    print("Work mode lets you ask Bibi to read and change files in ONE folder (or anywhere).")
+    print("  [f] files only: Bibi reads and changes files there; each change needs your OK.")
+    print("  [c] files and commands: Bibi may also run shell commands (each needs your OK).")
+    print("      A shell command is not limited to the folder.")
+    print("  [n] no work mode")
+    print("Safe mode (/safe on) blocks all of this until you switch it off with your PIN.")
     choice = input("\nChoose f, c or n (Enter = keep as is): ").strip().lower()
     if choice == "n":
         d["work"] = None
         save_memory(d, path)
-        print("Work rights removed.")
+        print("Work mode is off.")
     elif choice in ("f", "c"):
         current = (d.get("work") or {}).get("folder", "")
         hint = f" (Enter = {current})" if current else ""
         print('  Type a folder path, or "admin" for NO folder limit (the whole device).')
-        raw = input(f"Folder this person may work in{hint}: ").strip().strip('"') or current
+        raw = input(f"Folder Bibi may work in{hint}: ").strip().strip('"') or current
         if not raw:
             print("A folder is needed.")
             return
@@ -949,70 +1045,13 @@ def admin_work_rights(path, d):
         print(f"Saved: {describe_work(d['work'])}.")
 
 
-def list_users():
-    users = []
-    if USERS_DIR.exists():
-        for p in sorted(USERS_DIR.glob("user_*.json")):
-            try:
-                users.append((p, json.loads(p.read_text(encoding="utf-8"))))
-            except Exception:
-                pass
-    return users
-
-
-def admin_users():
-    """Create and manage people's profiles. Only names and basic info are
-    shown here, never what Bibi remembers about someone."""
-    while True:
-        users = list_users()
-        print(f"\nProfiles ({len(users)}):\n")
-        if not users:
-            print("  (none yet)")
-        for i, (p, d) in enumerate(users, 1):
-            pin = "PIN" if d.get("pin") else ("PIN pending" if d.get("pin_pending") else "no PIN")
-            print(f"  {i}. {d.get('name', p.stem)}  ({d.get('sessions', 0)} chats, "
-                  f"last seen {d.get('last_seen') or 'never'}, {pin}{work_label(d)})")
-        extra = "   [i] import old memory" if LEGACY_FILE.exists() else ""
-        cmd = input(f"\n[a] add   [w N] work rights   [r N] reset PIN   [d N] delete{extra}   Enter = back: "
-                    ).strip().lower()
-        if not cmd:
-            return
-        action, _, arg = cmd.partition(" ")
-        chosen = (users[int(arg) - 1] if arg.isdigit() and 1 <= int(arg) <= len(users)
-                  else None)
-        if action == "a":
-            name = input("Name of the new person: ").strip()
-            if not slugify(name):
-                print("A name is needed.")
-            elif profile_path(name).exists():
-                print("That profile already exists.")
-            else:
-                mem = new_memory(name)
-                mem["pin_pending"] = True
-                save_memory(mem, profile_path(name))
-                print(f"Created '{mem['name']}'. They choose their own PIN the first "
-                      "time they log in.")
-        elif action == "i" and LEGACY_FILE.exists():
-            import_legacy()
-        elif action == "w" and chosen:
-            admin_work_rights(*chosen)
-        elif action == "r" and chosen:
-            path, d = chosen
-            if input(f"Reset the PIN of '{d.get('name')}'? They choose a new one at "
-                     "their next login. [y/N] ").strip().lower() == "y":
-                d["pin"], d["pin_pending"] = None, True
-                save_memory(d, path)
-                print("PIN reset.")
-        elif action == "d" and chosen:
-            path, d = chosen
-            if input(f"Delete '{d.get('name')}' and everything Bibi remembers about "
-                     "them? [y/N] ").strip().lower() == "y":
-                d.setdefault("likes", {})
-                retract_votes(d)  # take their anonymous votes back too
-                path.unlink()
-                print("Profile deleted.")
-        else:
-            print("Use: a, w N, r N, d N (N is the number from the list).")
+def admin_work_settings():
+    """Menu 4: what work mode (/work) may do."""
+    mem = load_memory(PROFILE_FILE)
+    if mem is None:
+        print("There is no profile yet. Start 'ai bibi' once first.")
+        return
+    admin_work_rights(PROFILE_FILE, mem)
 
 
 def admin_skills():
@@ -1029,8 +1068,8 @@ def admin_skills():
             meta = items[name]
             print(f"  {i}. {name}  [{meta.get('status')}] [{scope_label(meta)}]  {meta.get('description', '')}")
             print(f"     keywords: {', '.join(meta['keywords'])}")
-        print("\nPublic = anyone can use it (weather, news...). Private = only its owner can use it,\n"
-              "and it may read files in the owner's work folder.")
+        print("\nPublic = can't touch files (weather, news...). Private = may read files in your\n"
+              "work folder, never write or delete.")
         cmd = input("\n[v N] view and test   [a N] approve   [s N] change public/private   "
                     "[r N] rewrite   [d N] delete   Enter = back: ").strip().lower()
         if not cmd:
@@ -1069,23 +1108,22 @@ def admin_skills():
             if problems:
                 print("Can't approve, the safety check failed: " + "; ".join(problems))
             elif input(
-                    (f"Approve as PRIVATE for {meta.get('owner')}? It runs on this computer, can read files "
-                     "in their work folder and contact the internet, only for them. [y/N] "
+                    ("Approve as PRIVATE? It runs on this computer, can read files in your work "
+                     "folder and contact the internet. [y/N] "
                      if scope == "private" else
                      "Approve as PUBLIC? It runs on this computer and contacts the internet whenever "
-                     "ANYONE asks a matching question. It can't read files. [y/N] ")
+                     "a matching question is asked. It can't read files. [y/N] ")
                     ).strip().lower() == "y":
                 skills.set_status(name, "approved")
                 print("Approved.")
         elif action == "s":
             if scope == "public":
-                owner = input("Make it private for which person? (name of the profile): ").strip()
-                known = {m["name"].lower(): m["name"] for _p, m in list_users()}
-                if owner.lower() in known:
-                    skills.set_scope(name, "private", known[owner.lower()])
-                    print(f"Now private: only {known[owner.lower()]} can use it.")
+                me = load_memory(PROFILE_FILE)
+                if me:
+                    skills.set_scope(name, "private", me["name"])
+                    print("Now private: only you can use it, and it may read files in your work folder.")
                 else:
-                    print("No profile with that name.")
+                    print("There is no profile yet.")
             else:
                 problems = lint(code, "public")
                 if problems:
@@ -1116,21 +1154,18 @@ def admin_skills():
 
 
 # ---------- admin chat: ask Bibi what she has learned ----------
-# The admin may know everything Bibi has stored, so this chat gets ALL profiles
-# (never the PINs), the stored general answers and the helper functions. It is
-# read-only: this chat can't change anything. It is separate from normal chats,
-# so people never see what the admin asks, and Bibi never tells a normal user
-# about other people.
+# You may know everything Bibi has stored, so this chat gets your profile (never the
+# PIN, which is kept in another file), the stored general answers and the helper
+# functions. It is read-only: this chat can't change anything.
 ADMIN_CHARS = int(os.getenv("BIBI_ADMIN_CHARS", "12000"))  # room for Bibi's notes in the prompt
 ADMIN_ASK_SYSTEM = (
-    "You are Bibi, talking with your ADMIN, the person who runs you. The admin "
-    "has the right to know everything you have learned and everything you did "
-    "for the people you talk with, so answer openly and by name. Use ONLY the "
-    "notes below. They are short summaries, not full transcripts, so if the "
-    "notes do not contain the answer, say so plainly. Never invent details, "
-    "people, conversations or advice. When asked what you did or advised for "
-    "someone, use the 'Bibi helped with' parts of their notes. Keep answers "
-    "short and clear, in the language the admin writes in."
+    "You are Bibi, talking with your OWNER, the one person you work for. They "
+    "have the right to know everything you have learned about them and everything "
+    "you did for them, so answer openly. Use ONLY the notes below. They are "
+    "short summaries, not full transcripts, so if the notes do not contain the "
+    "answer, say so plainly. Never invent details, conversations or advice. When "
+    "asked what you did or advised, use the 'Bibi helped with' parts of the "
+    "notes. Keep answers short and clear, in the language the owner writes in."
 )
 
 
@@ -1140,36 +1175,34 @@ def short(text, n):
 
 
 def admin_people_notes(per_user):
-    """What Bibi knows about each person: the newest facts and conversations."""
-    lines = ["PEOPLE BIBI TALKS WITH"]
-    users = list_users()
-    if not users:
-        lines.append("(nobody yet)")
-    for path, d in users:
-        lines.append(f"\n{d.get('name', path.stem)}: {d.get('sessions', 0)} chats, "
-                     f"last seen {d.get('last_seen') or 'never'}")
-        if d.get("likes"):
-            lines.append("  favorites: " + ", ".join(f"{k}: {v}" for k, v in d["likes"].items()))
-        if d.get("place"):
-            lines.append(f"  home town: {d['place']}")
-        facts = [f for f in d.get("facts", []) if isinstance(f, dict)][-per_user:]
-        if facts:
-            lines.append("  Facts Bibi learned:")
-            lines += [f"   - ({f.get('date', '')}) {short(f.get('text', ''), 160)}" for f in facts]
-        sums = [x for x in d.get("summaries", []) if isinstance(x, dict)][-per_user:]
-        if sums:
-            lines.append("  Conversations, oldest first:")
-            for x in sums:
-                row = f"   - {x.get('date', '')}: {short(x.get('text', ''), 220)}"
-                if x.get("advice"):
-                    row += f" | Bibi helped with: {short(x['advice'], 220)}"
-                lines.append(row)
+    """What Bibi knows about you: the newest facts and conversations."""
+    lines = ["WHAT BIBI KNOWS ABOUT YOU"]
+    d = load_memory(PROFILE_FILE)
+    if not d:
+        lines.append("(nothing yet)")
+        return "\n".join(lines)
+    lines.append(f"\n{d.get('name', 'you')}: {d.get('sessions', 0)} chats, "
+                 f"last seen {d.get('last_seen') or 'never'}")
+    if d.get("place"):
+        lines.append(f"  home town: {d['place']}")
+    facts = [f for f in d.get("facts", []) if isinstance(f, dict)][-per_user:]
+    if facts:
+        lines.append("  Facts Bibi learned:")
+        lines += [f"   - ({f.get('date', '')}) {short(f.get('text', ''), 160)}" for f in facts]
+    sums = [x for x in d.get("summaries", []) if isinstance(x, dict)][-per_user:]
+    if sums:
+        lines.append("  Conversations, oldest first:")
+        for x in sums:
+            row = f"   - {x.get('date', '')}: {short(x.get('text', ''), 220)}"
+            if x.get("advice"):
+                row += f" | Bibi helped with: {short(x['advice'], 220)}"
+            lines.append(row)
     return "\n".join(lines)
 
 
 def admin_general_notes(limit):
     """The stored general answers (shared by everybody) and Bibi's helpers."""
-    lines = ["\nGENERAL ANSWERS BIBI STORED (questions many people may ask)"]
+    lines = ["\nGENERAL ANSWERS BIBI STORED"]
     entries = sorted(qa.entries(), key=lambda kv: (kv[1].get("hits", 0),
                                                    kv[1].get("date", "")), reverse=True)
     if not entries:
@@ -1184,10 +1217,6 @@ def admin_general_notes(limit):
         lines.append("\nHELPER FUNCTIONS BIBI WROTE FOR LIVE DATA")
         lines += [f"- {n} [{m.get('status')}, {scope_label(m)}]: {short(m.get('description', ''), 120)}"
                   for n, m in helpers.items()]
-    favs = bibi_favorites()
-    if favs:
-        lines.append("\nBIBI'S OWN FAVORITES (from anonymous votes): " +
-                     ", ".join(f"{t}: {v}" for t, v in favs.items()))
     return "\n".join(lines)
 
 
@@ -1206,12 +1235,12 @@ def admin_ask():
     system = (ADMIN_ASK_SYSTEM + f"\nCurrent date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
               + notes)
     messages = [{"role": "system", "content": system}]
-    print("\nAsk Bibi what she has learned and what she did for people. She sees all")
-    print("profiles, conversation summaries and stored answers (never the PINs).")
-    print("Examples: 'What did you learn about Maria?'  'How did you help Tim?'")
+    print("\nAsk Bibi what she has learned about you and what she did for you. She sees")
+    print("your profile, the conversation summaries and the stored answers (never your PIN).")
+    print("Examples: 'What do you know about me?'  'What did you help me with last week?'")
     if trimmed:
         print("(Only the newest notes fit, older ones are left out. See BIBI_ADMIN_CHARS.)")
-    print("Commands: /who = list people, /clear = new conversation, Enter or /exit = back.")
+    print("Commands: /clear = new conversation, Enter or /exit = back.")
     while True:
         try:
             text = input("\nAdmin: ").strip()
@@ -1220,12 +1249,6 @@ def admin_ask():
             return
         if text in ("", "/exit", "/back"):
             return
-        if text == "/who":
-            for _p, d in list_users():
-                print(f"  - {d.get('name')}: {len(d.get('facts', []))} facts, "
-                      f"{len(d.get('summaries', []))} conversations noted, "
-                      f"{d.get('sessions', 0)} chats")
-            continue
         if text == "/clear":
             messages = messages[:1]
             print("(conversation cleared)")
@@ -1242,6 +1265,43 @@ def admin_ask():
         messages.append({"role": "assistant", "content": reply})
 
 
+# ---------- automation notes (things people may ask often) ----------
+NOTES = AutomationNotes(DATA_DIR / "automation_notes.json")
+AGENDA_BUILTIN = (AGENDA_HELP + "\n  Tools: get_events, add_event, delete_event (one event at a time). "
+                  "There is no tool to edit or move an event.")
+
+
+CHAT_BUILTIN = ("Normal chat: Bibi answers questions and remembers the person. Slash commands "
+                "(/memory /remember /forget /save /work /agenda /commands /style ...). Live data "
+                "(weather, news, prices, scores) is fetched by helper functions she wrote. General "
+                "knowledge answers are stored and reused. Agenda mode:\n" + AGENDA_BUILTIN)
+
+
+def automation_hook(where, request, actions, builtin=AGENDA_BUILTIN, force=False):
+    """After a finished request: write it down if it is worth automating."""
+    result = note_after_task(NOTES, client, MODEL, EXTRA, where, request, actions, builtin, force)
+    if result and result[0] == "new":
+        print(f"\n(Noted for later: '{result[1]['name']}' could become its own function. "
+              "The admin can have it built with /improve.)")
+
+
+def notes_command(arg):
+    """/notes in admin work mode: list the notes, mark one done or drop it."""
+    word, _, num = arg.strip().partition(" ")
+    if word in ("done", "drop") and num.strip().isdigit():
+        n = NOTES.set_status(int(num), "done" if word == "done" else "dropped")
+        print(f"Marked '{n['name']}' as {'done' if word == 'done' else 'dropped'}." if n
+              else "No open note with that number.")
+        return
+    opened = NOTES.open()
+    if not opened:
+        print("No open automation notes. Bibi writes one when she finishes a task that "
+              "people may ask often.")
+        return
+    print(NOTES.describe(opened))
+    print("\n/notes done N  (the function is built)    /notes drop N  (not worth it)")
+
+
 # ---------- admin: work mode and self-improvement ----------
 ADMIN_WORK_SYSTEM = (
     "You are Bibi, working for your ADMIN, the person who runs you, as a coding "
@@ -1251,8 +1311,8 @@ ADMIN_WORK_SYSTEM = (
 IMPROVE_TASK = (
     "SELF-REVIEW. Your own program files are in {folder}: bibi.py (the main "
     "program, long: read it in parts with start_line and end_line), bibi_qa.py "
-    "(stored general answers), bibi_skills.py (helper functions for live data) "
-    "and bibi_work.py (work mode). Do NOT change anything yet. Read the code, "
+    "(stored general answers), bibi_skills.py (helper functions for live data), "
+    "bibi_agenda.py (agenda mode) and bibi_work.py (work mode). Do NOT change anything yet. Read the code, "
     "then tell me honestly whether there is anything you would like to improve "
     "(bugs, fragile parts, confusing behaviour, missing features). Give a short "
     "numbered list of at most 5 proposals, each with the file, what you would "
@@ -1281,13 +1341,17 @@ def admin_work(improve_first=False):
     global _admin_agent
     if _admin_agent is None:
         _admin_agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR], admin=True,
-                                 allow=[TASK_SCRIPTS_DIR], approvals=approvals_for("admin"))
+                                 allow=[TASK_SCRIPTS_DIR], approvals=approvals_for(),
+                                 locked=safe_mode_on)
     agent = _admin_agent
     program = Path(__file__).resolve().parent
     print("\nWork mode (admin): Bibi reads and changes files in ONE folder you pick.")
     print("Each change is shown and only happens after you type y; the old version")
     print("of a changed file is saved in a _backups folder first. Bibi's stored data")
-    print("(profiles, PINs, answers) stays off limits here.")
+    print("(profile, PIN, answers) stays off limits here.")
+    if safe_mode_on():
+        print("\n*** Safe mode is ON: Bibi can only READ here. Type /safe off (needs your PIN) "
+              "to let her change things. ***")
     if improve_first:
         folder = str(program)
         print(f"\nFolder: {folder} (Bibi's own program files)")
@@ -1302,8 +1366,8 @@ def admin_work(improve_first=False):
         return
     print(f"\nWork mode in {agent.root}. Bibi can "
           f"{'read and change files and run commands' if agent.commands else 'read and change files'}.")
-    print("Commands: /cd FOLDER, /folder, /improve (Bibi reviews her own program), "
-          "/help, /back")
+    print("Commands: /cd FOLDER, /folder, /improve (Bibi reviews her own program and builds "
+          "her automation notes), /notes, /help, /back")
 
     def improve():
         if agent.base != program and agent.base not in program.parents:
@@ -1312,7 +1376,14 @@ def admin_work(improve_first=False):
             return
         if agent.root != program:
             print(agent.change_folder(str(program)))
-        agent.turn(IMPROVE_TASK.format(folder=program), system_for(agent))
+        task = IMPROVE_TASK.format(folder=program)
+        opened = NOTES.open()
+        if opened:
+            print(f"\n{len(opened)} automation note(s) go along with this review:\n{NOTES.describe(opened)}")
+            task += improve_task_part(NOTES.describe(opened))
+        agent.turn(task, system_for(agent))
+        if opened:
+            print("\nWhen a function is finished, mark its note with /notes done N (see /notes).")
 
     def system_for(a):
         return (ADMIN_WORK_SYSTEM + f" Current date and time: {datetime.now():%A %d %B %Y, %H:%M}.\n\n"
@@ -1335,10 +1406,19 @@ def admin_work(improve_first=False):
                 print(agent.root)
             elif cmd == "/improve":
                 improve()
+            elif cmd == "/notes":
+                notes_command(task[6:])
+            elif cmd == "/options":
+                print(OPTIONS_TEXT)
+            elif cmd == "/safe":
+                safe_command(task[5:])
             elif cmd == "/help":
                 print("  /cd FOLDER   switch folder inside the work folder (/cd .. up, /cd - back)\n"
                       "  /folder      show the current folder\n"
-                      "  /improve     Bibi reads her own program and says what she would improve\n"
+                      "  /improve     Bibi reads her own program and says what she would improve,\n"
+                      "               and builds the functions from her automation notes\n"
+                      "  /notes       her automation notes (/notes done N, /notes drop N)\n"
+                      "  /safe [on|off]  safe mode: no changes or commands (off needs your PIN)\n"
                       "  /back        return to the admin menu")
             else:
                 agent.turn(task, system_for(agent))
@@ -1581,13 +1661,71 @@ def move_task_script(t):
     return True
 
 
+
+_READ_ONLY = re.compile(r"^\s*(git\s+(status|log|diff|show|remote|branch|config|--version)|dir|ls|type|cat|echo|where|which|pwd|cd)\b", re.I)
+
+TASK_SCRIPT_TEMPLATE = '''#!/usr/bin/env python3
+"""Task script made by Bibi for: {title}
+Runs the commands that worked, in order. No model needed. Stops at the first real failure."""
+import subprocess
+import sys
+
+FOLDER = {folder!r}
+STEPS = {steps!r}
+
+
+def run(cmd):
+    print("> " + cmd)
+    r = subprocess.run(cmd, shell=True, cwd=FOLDER, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if out:
+        print(out)
+    return r.returncode, out
+
+
+for step in STEPS:
+    code, out = run(step)
+    if code != 0:
+        # "git commit" with nothing new to commit is fine, not a failure
+        if step.lower().startswith("git commit") and "nothing to commit" in out.lower():
+            print("(nothing new to commit, carrying on)")
+            continue
+        print("FAILED (exit code %d): %s" % (code, step))
+        sys.exit(code)
+print("Done.")
+'''
+
+
+def build_task_script(t, commands, root, target):
+    """Write the task script straight from the commands that worked: no model, no waiting.
+    Read-only look-around commands (git status, dir, ...) and repeats are left out."""
+    steps = []
+    for c in commands:
+        c = c.strip()
+        if c and not _READ_ONLY.match(c) and c not in steps:
+            steps.append(c)
+    if not steps:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(TASK_SCRIPT_TEMPLATE.format(title=t.get("title", "task"),
+                                                  folder=str(root), steps=steps),
+                      encoding="utf-8")
+    return True
+
+
 def run_one_task(tasks, t):
     """Run one saved task. The first time Bibi does it with the coding agent and
     then turns it into a script. After that the script just runs, no model
     needed (and only if it fails does Bibi look at the error). Every change
     and every command still needs the admin's OK."""
+    if safe_mode_on():
+        print("Safe mode is ON, so this task can't run (tasks change things on this PC).")
+        print("Switch it off first: 'ai bibi safe off' (needs your PIN), then run the task again.")
+        return
     agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR], admin=True,
-                      allow=[TASK_SCRIPTS_DIR], approvals=approvals_for("admin"))
+                      allow=[TASK_SCRIPTS_DIR], approvals=approvals_for(),
+                      locked=safe_mode_on)
     problem = agent.sync(t.get("folder", ""), t.get("commands"))
     if problem:
         print(f"Can't start this task: {problem}")
@@ -1605,6 +1743,11 @@ def run_one_task(tasks, t):
     t["last_run"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     save_tasks(tasks)
     script = t.get("script")
+    if script and not Path(script).is_file():
+        print(f"(the saved script is missing: {script}. Bibi makes a new one after this run.)")
+        t.pop("script", None)
+        script = None
+        save_tasks(tasks)
     try:
         if script and agent.commands and Path(script).is_file():
             # Automated: just run the saved script, Bibi doesn't have to think.
@@ -1625,17 +1768,16 @@ def run_one_task(tasks, t):
                 if not more:
                     break
                 agent.turn(more, system())
-            used = list(agent.command_log)
+            used = list(agent.ok_log)
             if used and agent.commands:
                 target = task_script_path(agent, t)
-                print(f"\nBibi ran {len(used)} command(s) for this task. Now she turns them "
-                      "into a script, so next time it runs by itself.")
-                agent.turn(AUTOMATE_TASK.format(commands="\n".join(used), script=target), system())
-                if target.is_file():
+                if build_task_script(t, used, agent.root, target):
                     t["script"] = str(target)
-                    print(f"Saved. Next time this task runs the script: {target}")
+                    save_tasks(tasks)
+                    print(f"\nBibi saved a script from the commands that worked, so next time "
+                          f"this task runs by itself without thinking: {target}")
                 else:
-                    print("Bibi did not make the script this time. She tries again next run.")
+                    print("\n(Only look-around commands were used, so there is no script to make.)")
             elif not agent.commands:
                 print("\n(Commands are off for this task, so there is nothing to turn into a script.)")
             else:
@@ -1659,6 +1801,10 @@ def run_tasks():
     print("==========================================\n")
     if not admin_login():
         print("No access.")
+        return
+    if safe_mode_on():
+        print("Safe mode is ON, so tasks can't run (they change things on this PC).")
+        print("Switch it off first: 'ai bibi safe off' (needs your PIN), then try again.")
         return
     while True:
         tasks = load_tasks()
@@ -1688,23 +1834,24 @@ def run_tasks():
 def run_admin():
     clear()
     print("==========================================")
-    print("   BIBI ADMIN - Bibi's general behaviour")
+    print("   BIBI ADMIN - Bibi's behaviour and your settings")
     print("==========================================\n")
     if not admin_login():
         print("No access.")
         return False
     load_personalities(seed=True)  # make sure the built-in personalities exist as files
     while True:
-        print("\n  1. Personalities: add, edit or remove the profiles people can choose")
-        print("  2. Default personality and general style (for everyone)")
+        print("\n  1. Personalities: add, edit or remove the ones you can choose")
+        print("  2. Default personality and general style")
         print("  3. Stored general answers: review, edit or delete")
-        print("  4. Profiles: create people, reset PINs, delete")
+        print("  4. Work rights: the folder and commands work mode (/work) may use")
         print("  5. Helper functions Bibi wrote for live data (weather, news...)")
-        print("  6. Admin PIN")
-        print("  7. Ask Bibi: what she learned and what she did for people (chat)")
+        print("  6. PIN: set, change or remove")
+        print("  7. Ask Bibi: what she learned about you and what she did for you (chat)")
         print("  8. Work mode: Bibi reads and changes files in a folder you pick")
         print("  9. Ask Bibi if she wants to improve any of her functions")
         print(" 10. Agent tasks: queue tasks that you run later with 'ai bibi tasks'")
+        print(f" 11. Safe mode (now {'ON' if safe_mode_on() else 'off'}): no changes or commands until you unlock it")
         print("  0. Done")
         choice = input("\nChoose: ").strip()
         if choice in ("", "0"):
@@ -1716,7 +1863,7 @@ def run_admin():
         elif choice == "3":
             admin_answers()
         elif choice == "4":
-            admin_users()
+            admin_work_settings()
         elif choice == "5":
             admin_skills()
         elif choice == "6":
@@ -1729,6 +1876,8 @@ def run_admin():
             admin_improve()
         elif choice == "10":
             admin_tasks()
+        elif choice == "11":
+            safe_menu()
 
 
 # ---------- prompt ----------
@@ -1752,9 +1901,8 @@ def build_system(mem):
                      "preferences listed below, if any, override it.")
     gen_lines = general_style_lines(gen)
     if gen_lines:
-        parts.append("Your general style, set by the person who runs you. It "
-                     "applies to everyone unless the person you are talking to "
-                     "says otherwise below:\n" + "\n".join(gen_lines))
+        parts.append("Your general style, set in the admin menu. The preferences "
+                     "listed below override it:\n" + "\n".join(gen_lines))
     style = mem.get("style", {})
     style_lines = [f"- {label}: {style[key]}"
                    for key, label, _q in QUESTIONS if style.get(key)]
@@ -1779,14 +1927,6 @@ def build_system(mem):
         recent = mem["summaries"][-MAX_SUMMARIES:]
         parts.append("Recent conversations:\n" +
                      "\n".join(f"- {s['date']}: {s['text']}" for s in recent))
-    favs = bibi_favorites()
-    if favs:
-        parts.append(
-            "Your own favorites, which grew out of what many people tell you "
-            "(you may call them yours): " +
-            ", ".join(f"favorite {t}: {v}" for t, v in favs.items()) +
-            ". You may say that lots of people you talk to like these too, "
-            "but never say who.")
     return "\n\n".join(parts)
 
 
@@ -1827,14 +1967,12 @@ def learn(mem, path, new_messages):
         "(job, family, hobbies, preferences, plans, habits, routines). "
         "Only include things they actually said. Do not guess or invent. "
         "Skip anything already known. Write each fact as a short sentence, "
-        "e.g. \"Likes cycling\". If the person clearly stated a personal "
-        f"favorite for any of these topics: {', '.join(TOPICS)}, put it under "
-        '"likes" as one lowercase word, e.g. {"color": "blue"}. '
+        "e.g. \"Likes cycling\". "
         "Also write a one-sentence summary of the conversation. "
         'Also write, under "advice", one sentence on what Bibi advised, answered '
         "or solved for the person (an empty string if Bibi did not help with "
         "anything concrete). " + talk_task + "\n\n"
-        'Reply with ONLY JSON like: {"new_facts": ["..."], "likes": {}, '
+        'Reply with ONLY JSON like: {"new_facts": ["..."], '
         '"summary": "...", "advice": "..."' + talk_json + '}'
     )
     print("\n(Bibi is thinking about what to remember...)")
@@ -1852,16 +1990,6 @@ def learn(mem, path, new_messages):
 
     added = [f for f in data.get("new_facts", [])
              if isinstance(f, str) and add_fact(mem, f)]
-    counted = []
-    likes = data.get("likes")
-    if mem.get("share", True) and isinstance(likes, dict):
-        for topic, value in likes.items():
-            topic = str(topic).strip().lower()
-            value = str(value).strip().lower()[:30]
-            if topic in TOPICS and value and value not in ("none", "unknown", "n/a"):
-                if vote(mem, topic, value):
-                    counted.append(f"{topic} = {value}")
-
     summary = data.get("summary")
     if isinstance(summary, str) and summary.strip():
         entry = {"date": datetime.now().strftime("%Y-%m-%d"), "text": summary.strip()}
@@ -1880,9 +2008,6 @@ def learn(mem, path, new_messages):
             print(f"  + {f}")
     else:
         print("(nothing new to remember)")
-    if counted:
-        print("Counted anonymously towards Bibi's own favorites: " +
-              ", ".join(counted) + "  (turn off with /share off)")
 
 
 # ---------- general question memory ----------
@@ -1957,8 +2082,8 @@ def needs_live_data(text):
 
 
 def skill_access(mem):
-    """What a PRIVATE helper of this person may read: their own work folder (or
-    anywhere with the 'admin' right), never Bibi's own data folder."""
+    """What a PRIVATE helper may read: your work folder (or anywhere with the
+    'admin' right), never Bibi's own data folder."""
     folder = str((mem.get("work") or {}).get("folder", "")).strip()
     blocked = [DATA_DIR]
     if not folder:
@@ -1969,7 +2094,7 @@ def skill_access(mem):
 
 
 def scope_label(meta):
-    return f"private: {meta.get('owner')}" if meta.get("scope", "public") == "private" else "public"
+    return "private" if meta.get("scope", "public") == "private" else "public"
 
 
 def rewrite_helper(name, meta, code, feedback):
@@ -2065,10 +2190,84 @@ def show_memory(mem):
         print(f"  {i}. {f['text']}  ({f['date']})")
 
 
+OPTIONS_TEXT = """  How to start Bibi (type these in the command window):
+    ai               straight to the chat (same as ai bibi)
+    ai /options      show this list
+
+    ai bibi          your companion who remembers you
+    ai bibi admin    admin: personalities, work rights, PIN, Bibi's behaviour, safe mode
+    ai bibi tasks    run the agent tasks you queued in ai bibi admin (menu 10)
+    ai bibi safe     show safe mode, or: ai bibi safe on / ai bibi safe off (off needs your PIN)
+    ai agenda        Bibi sees your Google agenda: summaries and adding events
+    ai web           use Bibi from your phone (over Tailscale)
+
+  Inside the chat you can type any of the lines above (e.g. "ai bibi tasks" or "ai agenda") and
+  go straight there; you come back to the chat afterwards. /admin and /tasks are shortcuts too.
+  /help shows all chat commands."""
+
+import bibi_agenda as _bibi_agenda
+_bibi_agenda.OPTIONS_TEXT = OPTIONS_TEXT  # so /options also works in agenda mode
+
+COMMANDS_HELP = (
+    "Commands: /memory /remember TEXT /forget N /save /pin /safe /qa /work /agenda /admin /tasks /place /setup "
+    "/personality /adapt /quick /style /commands /options /exit\n(While Bibi answers you can start "
+    "typing to add to it: Enter sends, Esc cancels, /stop stops her, /continue lets her carry on. "
+    "Ctrl+C also stops her answer.)")
+
+
+def is_ai_command(text):
+    """True for a line typed like the command window: 'ai bibi tasks', 'ai agenda', ..."""
+    parts = text.split()
+    return bool(parts) and parts[0].lower() == "ai"
+
+
+def run_ai_command(text, mem, agenda=None):
+    """Chat: type what you would type in the command window and go straight there.
+    agenda = (agenda agent, system prompt function) or None."""
+    words = [w.lower() for w in text.split()[1:]]
+    if words[:1] == ["bibi"]:
+        words = words[1:]
+    try:
+        if not words:
+            print("You are already in the chat.")
+            return
+        first = words[0]
+        if first in ("/options", "options", "/?", "help"):
+            print(OPTIONS_TEXT)
+        elif first == "admin" or first == "learn":
+            run_admin()
+        elif first == "tasks":
+            run_tasks()
+        elif first == "safe":
+            safe_menu(words[1:])
+        elif first == "agenda":
+            if agenda:
+                run_agenda(*agenda)
+            else:
+                print("Agenda mode is not available here.")
+        elif first == "web":
+            print("'ai web' starts its own server: run it in a separate command window.")
+        else:
+            print(f"Unknown option: {text.split()[1]}")
+            print(OPTIONS_TEXT)
+            return
+    except (KeyboardInterrupt, EOFError):
+        print()
+    fresh = load_memory(PROFILE_FILE)  # a screen above may have changed your settings
+    if fresh:
+        mem.clear()
+        mem.update(fresh)
+    print("\n(Back in the chat.)")
+
+
 def handle_command(text, mem, path):
     cmd, _, arg = text.partition(" ")
     arg = arg.strip()
-    if cmd == "/memory":
+    if cmd == "/options":
+        print(OPTIONS_TEXT)
+    elif cmd == "/help":
+        print(COMMANDS_HELP)
+    elif cmd == "/memory":
         show_memory(mem)
     elif cmd == "/remember":
         if add_fact(mem, arg, source="manual"):
@@ -2081,9 +2280,8 @@ def handle_command(text, mem, path):
             if input("Delete ALL your memories? [y/N] ").strip().lower() == "y":
                 mem["facts"], mem["summaries"], mem["talk_style"] = [], [], ""
                 mem["place"] = ""
-                retract_votes(mem)
                 save_memory(mem, path)
-                print("Memory wiped (your votes towards Bibi's favorites too).")
+                print("Memory wiped.")
         elif arg.isdigit() and 1 <= int(arg) <= len(mem["facts"]):
             removed = mem["facts"].pop(int(arg) - 1)
             save_memory(mem, path)
@@ -2091,7 +2289,7 @@ def handle_command(text, mem, path):
         else:
             print("Use /forget N (see /memory) or /forget all")
     elif cmd == "/commands":
-        ap = approvals_for(mem["name"])
+        ap = approvals_for()
         word, _, num = arg.partition(" ")
         if word == "clear":
             ap.clear()
@@ -2108,21 +2306,9 @@ def handle_command(text, mem, path):
             if items:
                 print("Use /commands forget N or /commands clear.")
     elif cmd == "/pin":
-        change_pin(mem, path)
-    elif cmd == "/share":
-        if arg == "off":
-            retract_votes(mem)
-            mem["share"] = False
-            save_memory(mem, path)
-            print("Your favorites no longer count towards Bibi's, and your "
-                  "earlier votes were taken back.")
-        elif arg == "on":
-            mem["share"] = True
-            save_memory(mem, path)
-            print("Your favorites will count anonymously from your next chat.")
-        else:
-            print(f"Sharing is {'on' if mem.get('share', True) else 'off'}. "
-                  "Use /share on or /share off.")
+        set_pin_flow()
+    elif cmd == "/safe":
+        safe_command(arg)
     elif cmd == "/style":
         show_style(mem)
     elif cmd == "/place":
@@ -2191,21 +2377,14 @@ def handle_command(text, mem, path):
             questions, files = qa.stats()
             print(f"Bibi has {questions} general question(s) stored in {files} keyword file(s) "
                   f"in {qa.folder}.  (/qa clear wipes them)")
-    elif cmd == "/bibi":
-        favs = bibi_favorites()
-        if favs:
-            for topic, value in favs.items():
-                print(f"  favorite {topic}: {value}")
-        else:
-            print(f"Bibi has no favorites yet (needs {MIN_VOTES} people per topic).")
     else:
-        print("Commands: /memory /remember TEXT /forget N /save /pin /share /bibi /qa /work /agenda /place /setup /personality /adapt /quick /style /commands /switch /exit\n(Web page: while Bibi answers you can type to add to it, /stop to stop her, /continue to let her carry on.)")
+        print(COMMANDS_HELP)
 
 
 # ---------- chat session ----------
 def read_work_rights(path, default=None):
-    """The admin's current decision, read from the profile file itself, so a
-    change by the admin takes effect even while the person is chatting."""
+    """Your current work rights, read from the profile file itself, so a change made in
+    the admin menu takes effect even while you are chatting."""
     try:
         work = json.loads(path.read_text(encoding="utf-8")).get("work")
     except Exception:
@@ -2214,16 +2393,19 @@ def read_work_rights(path, default=None):
 
 
 def run_work_mode(agent, mem, path, agenda=None):
-    """Work mode inside the chat: the coding agent, for people with work rights."""
+    """Work mode inside the chat: the coding agent (needs work rights)."""
     rights = mem["work"]
     problem = agent.sync(rights["folder"], rights.get("commands"))
     if problem:
-        print(f"Work mode can't start: {problem} Ask the admin.")
+        print(f"Work mode can't start: {problem} Check ai bibi admin, menu 4.")
         return
-    what = ("read and change files and run commands" if agent.commands
+    what = ("read files (safe mode is on)" if safe_mode_on()
+            else "read and change files and run commands" if agent.commands
             else "read and change files")
-    print(f"\nWork mode in {agent.root}. Bibi can {what} here and asks you before every change.")
-    print("Commands: /cd FOLDER, /folder, /agenda, /help, /back (return to the normal chat)")
+    print(f"\nWork mode in {agent.root}. Bibi can {what} here" + ("." if safe_mode_on() else " and asks you before every change."))
+    if safe_mode_on():
+        print("*** Safe mode is ON: Bibi can only READ here. /safe off (needs your PIN) lets her change things. ***")
+    print("Commands: /cd FOLDER, /folder, /agenda, /safe, /help, /back (return to the normal chat)")
     try:
         while True:
             task = input(f"\nwork:{agent.root.name or agent.root}> ").strip()
@@ -2232,7 +2414,7 @@ def run_work_mode(agent, mem, path, agenda=None):
             rights = read_work_rights(path, mem.get("work"))
             mem["work"] = rights
             if not rights:
-                print("\nYour work permission was removed by the admin.")
+                print("\nWork mode was switched off in the admin menu.")
                 return
             problem = agent.sync(rights["folder"], rights.get("commands"))
             if problem:
@@ -2244,12 +2426,21 @@ def run_work_mode(agent, mem, path, agenda=None):
             if cmd == "/back":
                 print("Back to the normal chat.")
                 return
+            if cmd == "/options":
+                print(OPTIONS_TEXT)
+                continue
+            if cmd == "ai":  # 'ai bibi tasks', 'ai agenda' ... typed here too
+                run_ai_command(task, mem, agenda)
+                continue
             if cmd == "/agenda" and agenda:
                 run_agenda(*agenda)  # (agenda agent, system prompt function)
                 print("\n(Back in work mode.)")
                 continue
             if cmd == "/cd":
                 print(agent.change_folder(task[3:]))
+                continue
+            if cmd == "/safe":
+                safe_command(task[5:])
                 continue
             if cmd in ("/folder", "/pwd"):
                 print(agent.root)
@@ -2258,6 +2449,7 @@ def run_work_mode(agent, mem, path, agenda=None):
                 print("  /cd FOLDER   switch folder inside your work folder (/cd .. up, /cd - back)\n"
                       "  /folder      show the current folder\n"
                       "  /agenda      open your agenda, then come back here\n"
+                      "  /safe [on|off]  safe mode: no changes or commands (off needs your PIN)\n"
                       "  /back        return to the normal chat")
                 continue
             agent.turn(task, build_system(mem) + "\n\n" + work_rules(agent.root, agent.commands, agent.unrestricted))
@@ -2359,10 +2551,117 @@ def install_web_input():
     builtins.input = _box_input
 
 
+# ---- typing while Bibi is answering (Windows console) ----
+# Just start typing while she answers. The answer freezes while you type, so you can compose
+# calmly; Enter sends it (she stops where she is and takes your text as the next message),
+# Esc throws it away and she carries on, /stop stops her. Ctrl+C also stops the answer
+# (at the "You:" prompt it still leaves Bibi, as before).
+_pending_steer = None
+_real_input = None
+
+
+def _console_typing_available():
+    return bool(msvcrt) and os.name == "nt" and INPUT_BOX is None and sys.stdin.isatty()
+
+
+def _steer_input(prompt=""):
+    """input() that first hands over a line typed while Bibi was answering."""
+    global _pending_steer
+    if _pending_steer is not None and prompt.strip() == "You:":
+        line, _pending_steer = _pending_steer, None
+        print(prompt + line)
+        return line
+    return _real_input(prompt)
+
+
+def _steer(line):
+    """The line becomes the next message to Bibi (console)."""
+    global _pending_steer, _real_input
+    if _real_input is None:
+        _real_input = builtins.input
+        builtins.input = _steer_input
+    _pending_steer = line
+
+
+def _pieces_console(stream):
+    global _interrupted
+    chunks = queue.Queue()
+
+    def pump():
+        try:
+            for chunk in stream:
+                chunks.put(chunk)
+            chunks.put(None)
+        except Exception as e:
+            chunks.put(e)
+    threading.Thread(target=pump, daemon=True).start()
+
+    def stop_stream():
+        global _interrupted
+        _interrupted = True
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+    typed = None  # None = not typing; otherwise the text typed so far
+    try:
+        while True:
+            while msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):  # arrow or function key: a second code follows
+                    msvcrt.getwch()
+                    continue
+                if typed is None:
+                    if not ch.isprintable():
+                        continue
+                    typed = ""
+                    print("\n\n(typing: Enter = send, Esc = cancel, /stop = stop her)\n> ",
+                          end="", flush=True)
+                if ch in ("\r", "\n"):
+                    line, typed = typed.strip(), None
+                    print()
+                    if not line:
+                        continue
+                    stop_stream()
+                    if line.lower() not in STOP_WORDS:
+                        _steer(line)
+                    return
+                if ch == "\x1b":
+                    typed = None
+                    print("  (cancelled)\n", end="", flush=True)
+                elif ch == "\x08":
+                    if typed:
+                        typed = typed[:-1]
+                        print("\b \b", end="", flush=True)
+                elif ch.isprintable():
+                    typed += ch
+                    print(ch, end="", flush=True)
+            if typed is not None:
+                time.sleep(0.05)  # typing: nothing new is shown, the answer waits in the queue
+                continue
+            try:
+                chunk = chunks.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                return
+            if isinstance(chunk, Exception):
+                raise chunk
+            if chunk.choices:
+                yield chunk.choices[0].delta.content or ""
+    except KeyboardInterrupt:
+        print()
+        stop_stream()  # Ctrl+C while she answers: stop the answer, stay in the chat
+
+
 def _pieces(stream):
-    """The text pieces of an answer. In web mode this also stops early when the person types."""
+    """The text pieces of an answer. This also stops early when the person types."""
     global _interrupted
     if INPUT_BOX is None:
+        if _console_typing_available():
+            yield from _pieces_console(stream)
+            return
         for chunk in stream:
             if chunk.choices:
                 yield chunk.choices[0].delta.content or ""
@@ -2406,7 +2705,6 @@ def _pieces(stream):
 def stream_reply(messages, model=None):
     global _answering, _interrupted
     model = model or MODEL
-    ensure_loaded(model)  # coding model: load it with our context length + GPU offload (once)
     _interrupted = False
     reply = ""
     if INPUT_BOX is not None:
@@ -2433,19 +2731,24 @@ def stream_reply(messages, model=None):
 
 
 def run_session(path, mem, start_agenda=False):
-    """Chat as one person. Returns 'switch' or 'quit'."""
+    """Chat. Returns 'quit'."""
     clear()
     messages = [{"role": "system", "content": build_system(mem)}]
     learned_upto = 1  # messages before this index were already learned from
     pending = []      # general questions whose answers still have to be filed
     pending_skills = []  # live-data questions that still need a helper written
+    chat_checks = 0  # requests judged for automation this session (a few at most: each is one model call)
     agenda_declined = False  # said no to "open your agenda?": don't ask again this session
     work_agent = WorkAgent(client, WORK_MODEL, EXTRA, trees=[DATA_DIR, GENERAL_DIR],
                            flats=[Path(__file__).parent],
-                           approvals=approvals_for(mem["name"]))  # for /work
-    agenda_agent = AgendaAgent(client, AGENDA_MODEL, EXTRA, DATA_DIR / "agenda", mem["name"])  # for /agenda
+                           approvals=approvals_for(), locked=safe_mode_on)  # for /work
+    agenda_agent = AgendaAgent(client, AGENDA_MODEL, EXTRA, DATA_DIR / "agenda", AGENDA_PERSON,
+                              on_done=automation_hook)  # for /agenda
     print(f"Hi {mem['name']}! ({len(mem['facts'])} things remembered. "
-          "Type /memory to see them, /switch to change user, /exit to quit.)")
+          "Type /memory to see them, /safe for safe mode, /exit to quit.)")
+    if safe_mode_on():
+        print("\n*** SAFE MODE IS ON: Bibi can chat and read, but nothing on this PC can be changed "
+              "or run. /safe off (needs your PIN) switches it off. ***")
 
     if mem["sessions"] == 0:  # Bibi speaks first on the very first meeting
         print("\nBibi: ", end="", flush=True)
@@ -2463,8 +2766,8 @@ def run_session(path, mem, start_agenda=False):
         run_agenda(agenda_agent, lambda: build_system(mem))
         print("\n(Normal chat. Type /agenda to go back to agenda mode.)")
 
-    # Someone with the "admin" (no folder limit) right goes straight into work
-    # mode after logging in. /back returns to the normal chat, /work comes back.
+    # With the "admin" (no folder limit) right you go straight into work
+    # mode after starting. /back returns to the normal chat, /work comes back.
     rights = read_work_rights(path, mem.get("work"))
     if (rights and str(rights.get("folder", "")).lower() == "admin"
             and not start_agenda):  # the Agenda tab / 'ai agenda' goes to the normal chat afterwards
@@ -2478,22 +2781,38 @@ def run_session(path, mem, start_agenda=False):
             text = input("\nYou: ").strip()
             if not text:
                 continue
-            mem["work"] = read_work_rights(path, mem.get("work"))  # the admin may have changed it
+            mem["work"] = read_work_rights(path, mem.get("work"))  # you may have changed it in the admin menu
             if text.lower() == "/continue":
                 text = "Please continue exactly where you stopped."
             if text == "/exit":
-                break
-            if text == "/switch":
-                result = "switch"
                 break
             if text == "/work":
                 if mem.get("work"):
                     run_work_mode(work_agent, mem, path, (agenda_agent, lambda: build_system(mem)))
                 else:
-                    print("Work mode isn't enabled for you. Ask the admin to give you access.")
+                    print("Work mode is off. Turn it on in 'ai bibi admin', menu 4.")
                 continue
             if text == "/agenda":
                 run_agenda(agenda_agent, lambda: build_system(mem))
+                continue
+            if is_ai_command(text):  # 'ai bibi tasks', 'ai agenda' ... typed inside the chat
+                run_ai_command(text, mem, (agenda_agent, lambda: build_system(mem)))
+                messages[0]["content"] = build_system(mem)
+                continue
+            if text.lower() in ("/admin", "/tasks"):  # same as ai bibi admin / ai bibi tasks, then back here
+                try:
+                    if text.lower() == "/admin":
+                        run_admin()  # asks for your PIN itself
+                    else:
+                        run_tasks()  # asks for your PIN itself
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                fresh = load_memory(PROFILE_FILE)  # the admin menu may have changed your settings
+                if fresh:
+                    mem.clear()
+                    mem.update(fresh)
+                messages[0]["content"] = build_system(mem)
+                print("\n(Back in the chat.)")
                 continue
             if text == "/save":
                 learn(mem, path, messages[learned_upto:])
@@ -2550,6 +2869,16 @@ def run_session(path, mem, start_agenda=False):
                              "content": reply if reply.strip() else "(stopped before answering)"})
             if general and not _interrupted:
                 queue_question(pending, text)
+            # A job (not a question) asked in the normal chat: would it be worth automating?
+            # Live data and code have their own systems (helper functions, work mode).
+            if (chat_checks < 5 and not general and not note and not _interrupted
+                    and reply.strip() and model == MODEL and looks_like_task(text)):
+                chat_checks += 1
+                try:
+                    automation_hook("normal chat", text, [("chat_answer", {}, reply)],
+                                    CHAT_BUILTIN, force=True)
+                except Exception:
+                    pass  # noting something for later must never disturb the chat
     except (KeyboardInterrupt, EOFError):
         print()
 
@@ -2559,7 +2888,7 @@ def run_session(path, mem, start_agenda=False):
         write_skills(pending_skills)
     except (KeyboardInterrupt, EOFError):
         print()
-    mem["work"] = read_work_rights(path, mem.get("work"))  # never undo the admin's change
+    mem["work"] = read_work_rights(path, mem.get("work"))  # never undo a change made in the admin menu
     mem["sessions"] += 1
     mem["last_seen"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     save_memory(mem, path)
@@ -2569,14 +2898,11 @@ def run_session(path, mem, start_agenda=False):
 def migrate_old_data():
     """Move data saved next to the script by earlier versions into DATA_DIR."""
     here = Path(__file__).parent
-    old_users, old_traits = here / "bibi_users", here / "bibi_traits.json"
-    if old_users.is_dir() and not USERS_DIR.exists():
+    old_users = here / "bibi_users"
+    if old_users.is_dir() and not OLD_USERS_DIR.exists() and not PROFILE_FILE.exists():
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old_users), str(USERS_DIR))
-        print(f"(moved old profiles to {USERS_DIR})")
-    if old_traits.is_file() and not TRAITS_FILE.exists():
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old_traits), str(TRAITS_FILE))
+        shutil.move(str(old_users), str(OLD_USERS_DIR))
+        print(f"(moved old profiles to {OLD_USERS_DIR})")
     # general answers used to be in Private_Info_BiBi\BiBi (never reached git)
     moved = migrate_folder(OLD_QA_DIR, qa.folder)
     if moved:
@@ -2587,26 +2913,25 @@ def main():
     if os.getenv("BIBI_WEB"):
         install_web_input()  # web page: read typing in a thread, so it works while Bibi answers
     migrate_old_data()
-    # "admin" starts admin mode; "learn" still works as an older name for it
-    admin_mode = any(a.lower() in ("admin", "learn") for a in sys.argv[1:])
-    agenda_first = any(a.lower() == "agenda" for a in sys.argv[1:])  # ai agenda
+    words = [a.lower() for a in sys.argv[1:]]
+    # "admin" opens the admin menu; "learn" still works as an older name for it
+    admin_mode = any(a in ("admin", "learn") for a in words)
+    agenda_first = "agenda" in words  # ai agenda
     try:
-        if any(a.lower() == "tasks" for a in sys.argv[1:]):  # ai bibi tasks
+        path, mem = ensure_profile()
+        if "safe" in words:  # ai bibi safe [on|off]
+            safe_menu(words)
+            return
+        if "tasks" in words:  # ai bibi tasks
             run_tasks()
             return
-        if admin_mode:  # admin mode: change Bibi's general behaviour, no user login
+        if admin_mode:  # the admin menu: Bibi's behaviour and your settings
             run_admin()
             if input("\nStart chatting now? [y/N] ").strip().lower() != "y":
                 return
-        while True:
-            picked = pick_user()
-            if picked is None:
-                break
-            path, mem = picked
-            first, agenda_first = agenda_first, False
-            if run_session(path, mem, first) == "quit" or os.getenv("BIBI_WEB_USER"):
-                print("Bye! Bibi will remember this.")  # on the web, /switch and /exit end the session
-                break
+            mem = load_memory(PROFILE_FILE) or mem  # the admin menu may have changed things
+        run_session(path, mem, agenda_first)
+        print("Bye! Bibi will remember this.")
     except (KeyboardInterrupt, EOFError):
         print()
 
